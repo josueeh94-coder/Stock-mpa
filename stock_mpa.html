@@ -3,230 +3,341 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>STOCK MPA</title>
+  <meta name="theme-color" content="#facc15" />
+  <title>Stock MPA</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    body { font-family: 'Inter', system-ui, -apple-system, sans-serif; background-color: #ffffff; color: #111827; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
 </head>
-<body class="bg-slate-950 text-slate-100 min-h-screen p-4">
-  <div class="max-w-3xl mx-auto space-y-6">
-    <header class="flex items-center justify-between border-b border-slate-800 pb-4">
-      <div>
-        <h1 class="text-2xl font-bold tracking-tight">STOCK MPA</h1>
-        <p id="statusText" class="text-xs text-slate-400">Sin sesión · Cola offline: 0</p>
+<body class="min-h-screen flex flex-col bg-white text-gray-900">
+
+  <div id="toast-container" class="fixed top-4 right-4 left-4 sm:left-auto sm:w-96 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+  <div id="confirm-modal" class="hidden fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl max-w-md w-full p-6 shadow-xl border border-gray-200">
+      <h3 id="confirm-title" class="text-lg font-bold text-gray-900 mb-2">Confirmar acción</h3>
+      <p id="confirm-message" class="text-sm text-gray-700 mb-6"></p>
+      <div class="flex gap-3 justify-end">
+        <button id="confirm-cancel-btn" class="px-4 py-2.5 rounded-lg border border-gray-300 text-gray-800 font-semibold hover:bg-gray-50">Cancelar</button>
+        <button id="confirm-ok-btn" class="px-4 py-2.5 rounded-lg bg-yellow-400 text-gray-900 font-bold hover:bg-yellow-500">Confirmar</button>
       </div>
-      <button id="logoutBtn" class="hidden px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-sm">
-        Salir
-      </button>
-    </header>
-
-    <!-- LOGIN -->
-    <section id="loginCard" class="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
-      <h2 class="text-lg font-semibold">Iniciar sesión</h2>
-      <form id="loginForm" class="space-y-3">
-        <input id="emailInput" type="email" required placeholder="Correo (ej. josueeh94@gmail.com)"
-          class="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-sm" />
-        <input id="passwordInput" type="password" required placeholder="Contraseña"
-          class="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-sm" />
-        <button type="submit" class="w-full py-2.5 rounded bg-emerald-600 hover:bg-emerald-500 font-medium text-sm">
-          Entrar
-        </button>
-      </form>
-      <p id="loginError" class="text-sm text-rose-400 hidden"></p>
-    </section>
-
-    <!-- APP -->
-    <main id="appSection" class="hidden space-y-6">
-      <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-wrap gap-4 items-center justify-between">
-        <div>
-          <p class="text-xs text-slate-400">Usuario activo</p>
-          <p id="profileInfo" class="font-semibold"></p>
-        </div>
-        <button id="syncBtn" class="px-3 py-2 rounded bg-sky-600 hover:bg-sky-500 text-sm font-medium">
-          Sincronizar cola
-        </button>
-      </section>
-
-      <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-        <h2 class="font-semibold">Registrar movimiento</h2>
-        <form id="movementForm" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <input id="erpInput" required placeholder="Código ERP"
-            class="px-3 py-2 rounded bg-slate-950 border border-slate-700 text-sm" />
-          <input id="deltaInput" type="number" required placeholder="Delta (ej. -1 o 2)"
-            class="px-3 py-2 rounded bg-slate-950 border border-slate-700 text-sm" />
-          <button type="submit" class="px-3 py-2 rounded bg-emerald-600 hover:bg-emerald-500 text-sm font-medium">
-            Guardar
-          </button>
-        </form>
-      </section>
-
-      <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-        <h2 class="font-semibold">Últimos movimientos (Realtime)</h2>
-        <ul id="movementsList" class="divide-y divide-slate-800 text-sm"></ul>
-      </section>
-    </main>
+    </div>
   </div>
+
+  <div id="edit-base-modal" class="hidden fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl max-w-md w-full p-6 shadow-xl border border-gray-200">
+      <h3 class="text-lg font-bold text-gray-900 mb-1">Modificar Stock Base (STL)</h3>
+      <p id="edit-base-subtitle" class="text-xs font-semibold text-gray-600 mb-4"></p>
+      <form id="edit-base-form" class="space-y-4">
+        <div>
+          <label class="block text-sm font-bold text-gray-800 mb-1">Nuevo stock base</label>
+          <input id="edit-base-qty" type="number" min="0" required class="w-full px-3.5 py-2.5 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-yellow-400" />
+        </div>
+        <div>
+          <label class="block text-sm font-bold text-gray-800 mb-1">Motivo obligatorio</label>
+          <textarea id="edit-base-reason" rows="2" required minlength="3" placeholder="Ej. Ajuste de dotación inicial"
+            class="w-full px-3.5 py-2.5 rounded-lg border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-yellow-400"></textarea>
+        </div>
+        <div class="flex gap-3 justify-end">
+          <button type="button" id="edit-base-cancel" class="px-4 py-2.5 rounded-lg border border-gray-300 text-gray-800 font-semibold hover:bg-gray-50">Cancelar</button>
+          <button type="submit" class="px-4 py-2.5 rounded-lg bg-yellow-400 text-gray-900 font-bold hover:bg-yellow-500">Guardar cambio</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="app" class="flex-1 flex flex-col"></div>
+
+  <footer class="bg-gray-800 text-gray-200 text-center py-4 px-4 mt-auto">
+    <p class="text-xs font-medium tracking-wide">Stock MPA creado por Josue Crespo Blanco</p>
+  </footer>
 
   <script>
     const SUPABASE_URL = 'https://hxznsdlrvsshtskvsygu.supabase.co';
+    ';
     const SUPABASE_ANON_KEY = 'sb_publishable_vrKuJxxCMtwq5HmvxbS_YA_dpfqQLEk';
-    const QUEUE_KEY = 'stock_mpa_offline_queue_v1';
+    const sb = (SUPABASE_URL.includes('YOUR_PROJECT') || !window.supabase)
+      ? null
+      : window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-    let currentProfile = null;
+    const STORAGE_KEY = 'stock_mpa_pwa_v2_sb';
+
+    const INITIAL_CATALOG = [
+      { category: 'CLIMAX', erp: '2900-000028', description: 'TARJETA M2M', baseQty: 30, isLock: false },
+      { category: 'CLIMAX', erp: '2900-000029', description: 'TARJETA RR', baseQty: 10, isLock: false },
+      { category: 'CLIMAX', erp: '3402-000135', description: 'KIT HD', baseQty: 10, isLock: false },
+      { category: 'CLIMAX', erp: '3401-000420', description: 'KIT CLIMAX', baseQty: 5, isLock: false },
+      { category: 'CLIMAX', erp: '3402-000030', description: 'CENTRAL CLIMAX', baseQty: 1, isLock: false },
+      { category: 'CLIMAX', erp: '2503-000012', description: 'ENCHUFE SEGURO', baseQty: 0, isLock: false },
+      { category: 'CLIMAX', erp: '3514-000041', description: 'TAG', baseQty: 10, isLock: false },
+      { category: 'CLIMAX', erp: '3412-000165', description: 'PIRCAM 892', baseQty: 10, isLock: false },
+      { category: 'CLIMAX', erp: '3412-000198', description: 'PIRCAM 892 HD', baseQty: 10, isLock: false },
+      { category: 'CLIMAX', erp: '3412-000155', description: 'EXTERIOR', baseQty: 2, isLock: false },
+      { category: 'CLIMAX', erp: '3854-000537', description: 'HUMOS', baseQty: 4, isLock: false },
+      { category: 'CLIMAX', erp: '3406-000018', description: 'MAGNETICO', baseQty: 40, isLock: false },
+      { category: 'CLIMAX', erp: '3416-000029', description: 'MANDO', baseQty: 10, isLock: false },
+      { category: 'CLIMAX', erp: '3406-000019', description: 'INERCIAL', baseQty: 10, isLock: false },
+      { category: 'CLIMAX', erp: '3419-000538', description: 'REPETIDOR HD', baseQty: 4, isLock: false },
+      { category: 'CLIMAX', erp: '3404-000039', description: 'TECLADO', baseQty: 2, isLock: false },
+      { category: 'CLIMAX', erp: '3412-000166', description: 'PIR', baseQty: 6, isLock: false },
+      { category: 'CLIMAX', erp: '3415-000044', description: 'COLGANTE', baseQty: 10, isLock: false },
+      { category: 'CLIMAX', erp: '3410-000016', description: 'INUNDACION', baseQty: 1, isLock: false },
+      { category: 'CLIMAX', erp: '3412-000141', description: 'ROTURA LUNAS', baseQty: 1, isLock: false },
+      { category: 'CLIMAX', erp: '3854-000176', description: 'CO-8 CLIMAX @ CARBON MONOXIDE DETECTOR CLIMAX REF. CO-8', baseQty: 1, isLock: false },
+      { category: 'CLIMAX', erp: '3417-000065', description: 'BX-23 CLIMAX @ OUTDOOR SIREN CLIMAX REF. BX-23', baseQty: 0, isLock: false },
+      { category: 'CLIMAX', erp: '3417-000066', description: 'SR-32 CLIMAX @ INDOOR SIREN CLIMAX REF. SR-32', baseQty: 0, isLock: false },
+      { category: 'PROVIEW RSI', erp: '3514-000029', description: 'PW TAG', baseQty: 5, isLock: false },
+      { category: 'PROVIEW RSI', erp: '3409-000048', description: 'PW PIRCAM', baseQty: 3, isLock: false },
+      { category: 'PROVIEW RSI', erp: '3402-000107', description: 'PW CENTRAL', baseQty: 1, isLock: false },
+      { category: 'PROVIEW RSI', erp: '2351-000108', description: 'ALIMENTACION', baseQty: 1, isLock: false },
+      { category: 'PROVIEW RSI', erp: '3853-000227', description: 'PW HUMOS', baseQty: 0, isLock: false },
+      { category: 'PROVIEW RSI', erp: '3416-000008', description: 'PW MANDO', baseQty: 1, isLock: false },
+      { category: 'PROVIEW RSI', erp: '3406-000033', description: 'PW MAGNETICO', baseQty: 2, isLock: false },
+      { category: 'PROVIEW RSI', erp: '3417-000125', description: 'SIRENA INTERIOR', baseQty: 1, isLock: false },
+      { category: 'PROVIEW RSI', erp: '3404-000029', description: 'TECLADO PW', baseQty: 4, isLock: false },
+      { category: 'PROVIEW RSI', erp: '3412-000149', description: 'PW PIR', baseQty: 1, isLock: false },
+      { category: 'CAM', erp: '3359-000008', description: 'PTZ 360 GVMS', baseQty: 10, isLock: false },
+      { category: 'CAM', erp: '3351-000034', description: 'IP CUBE GVMS', baseQty: 4, isLock: false },
+      { category: 'CAM', erp: '3364-000024', description: 'DOMO NEGOCIO GVMS', baseQty: 10, isLock: false },
+      { category: 'CTV', erp: '3361-000521', description: 'GRABADOR 4 CANALES', baseQty: 1, isLock: false },
+      { category: 'CTV', erp: '3361-000522', description: 'GRABADOR 8 CANALES', baseQty: 1, isLock: false },
+      { category: 'CTV', erp: '3354-000241', description: 'CCTV MINI DOMO', baseQty: 1, isLock: false },
+      { category: 'CTV', erp: '3354-000245', description: 'CCTV FUENTE', baseQty: 4, isLock: false },
+      { category: 'CTV', erp: '2352-000278', description: 'BATERIA DE ZINC', baseQty: 1, isLock: false },
+      { category: 'CTV', erp: '2350-000015', description: 'SAI 2 TOMAS', baseQty: 1, isLock: false },
+      { category: 'CTV', erp: '2350-000034', description: 'SAI COMPACTO', baseQty: 10, isLock: false },
+      { category: 'CERRADURA', erp: '3500-001266', description: '5906288551195 TEDEE @ PROSEGUR SILVER SMART LOCK', baseQty: 2, isLock: true },
+      { category: 'CERRADURA', erp: '3500-001269', description: '5907452134039 GERDA @ EUROPEAN CYLINDER - 30/40', baseQty: 2, isLock: true },
+      { category: 'CERRADURA', erp: '3500-001270', description: '5907452134022 GERDA @ EUROPEAN CYLINDER - 35/35', baseQty: 2, isLock: true },
+      { category: 'CERRADURA', erp: '3500-001271', description: '5907452134046 GERDA @ EUROPEAN CYLINDER - 30/50', baseQty: 2, isLock: true },
+      { category: 'CERRADURA', erp: '3500-001268', description: '5907452031352 GERDA @ MODULAR EUROPEAN CYLINDER', baseQty: 2, isLock: true },
+      { category: 'OTROS MATERIALES', erp: '3005-000581', description: 'SWITCH 5 PUERTOS', baseQty: 2, isLock: false }
+    ];
+
+    function generateId(prefix = 'id') {
+      return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+    function getTodayISO() {
+      const tzDate = new Date(new Date().toLocaleString('en-US', { timeZone: 'Europe/Madrid' }));
+      return `${tzDate.getFullYear()}-${String(tzDate.getMonth() + 1).padStart(2, '0')}-${String(tzDate.getDate()).padStart(2, '0')}`;
+    }
+    function getCurrentMonthKey() { return getTodayISO().slice(0, 7); }
+    function getISOWeek(dateStr = getTodayISO()) {
+      const d = new Date(dateStr + 'T12:00:00');
+      d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+      const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+      const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
+      return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+    }
+    function nowMadridString() { return new Date().toLocaleString('es-ES', { timeZone: 'Europe/Madrid' }); }
+
+    function buildInitialState() {
+      return {
+        settings: { addonCommissionEur: 7, lockCommissionEur: 12, minStockThreshold: 2 },
+        users: [],
+        catalog: INITIAL_CATALOG,
+        stockBase: {},
+        movements: [],
+        addons: [],
+        returns: [],
+        transfers: [],
+        weeklyForms: {},
+        auditLogs: [{
+          id: generateId('aud'),
+          timestamp: nowMadridString(),
+          actorName: 'Sistema',
+          action: 'INICIALIZACION_CATALOGO',
+          targetTech: 'Todos',
+          erp: '-',
+          details: '49 referencias ERP cargadas.'
+        }],
+        syncQueue: []
+      };
+    }
+
+    function loadState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return buildInitialState();
+        return { ...buildInitialState(), ...JSON.parse(raw) };
+      } catch (e) { return buildInitialState(); }
+    }
+
+    function saveState() { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+
+    let state = loadState();
+    let currentUser = null;
+    let currentView = 'home';
+    let isOnline = navigator.onLine;
+    let searchQuery = '';
+    let selectedCategory = 'TODAS';
+    let selectedMonthFilter = getCurrentMonthKey();
+    let selectedTechFilter = 'ALL';
+    let editingBaseErp = null;
+    let installLines = [{ erp: INITIAL_CATALOG[0].erp, qty: 1 }];
     let realtimeChannel = null;
 
-    const el = (id) => document.getElementById(id);
-
-    function getQueue() {
-      try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]'); }
-      catch { return []; }
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toast-container');
+      const el = document.createElement('div');
+      const colors = {
+        success: 'bg-green-700 text-white border-green-800',
+        error: 'bg-red-700 text-white border-red-800',
+        warning: 'bg-yellow-400 text-gray-900 border-yellow-500',
+        info: 'bg-gray-900 text-white border-gray-700'
+      };
+      el.className = `pointer-events-auto px-4 py-3 rounded-xl shadow-lg border text-sm font-semibold ${colors[type] || colors.info}`;
+      el.textContent = message;
+      container.appendChild(el);
+      setTimeout(() => el.remove(), 3500);
     }
 
-    function setQueue(items) {
-      localStorage.setItem(QUEUE_KEY, JSON.stringify(items));
-      updateStatus();
+    function askConfirm(title, message, onConfirm) {
+      const modal = document.getElementById('confirm-modal');
+      document.getElementById('confirm-title').textContent = title;
+      document.getElementById('confirm-message').textContent = message;
+      modal.classList.remove('hidden');
+      const okBtn = document.getElementById('confirm-ok-btn');
+      const cancelBtn = document.getElementById('confirm-cancel-btn');
+      const cleanup = () => { modal.classList.add('hidden'); okBtn.onclick = null; cancelBtn.onclick = null; };
+      okBtn.onclick = () => { cleanup(); onConfirm(); };
+      cancelBtn.onclick = cleanup;
     }
 
-    function updateStatus() {
-      const q = getQueue().length;
-      const online = navigator.onLine ? 'Online' : 'Offline';
-      const user = currentProfile ? `${currentProfile.full_name} (${currentProfile.role})` : 'Sin sesión';
-      el('statusText').textContent = `${online} · ${user} · Cola offline: ${q}`;
+    async function syncCatalogToSupabase() {
+      if (!sb) return showToast('Configura SUPABASE_URL y SUPABASE_ANON_KEY.', 'error');
+      const payload = state.catalog.map(c => ({
+        erp: c.erp, category: c.category, description: c.description, base_qty: c.baseQty, is_lock: c.isLock
+      }));
+      const { error } = await sb.from('catalog_items').upsert(payload, { onConflict: 'erp' });
+      if (error) return showToast(`Error catalogo: ${error.message}`, 'error');
+      showToast('49 materiales sincronizados en catalog_items.', 'success');
     }
 
-    async function loadProfile(userId) {
-      const { data, error } = await sb
-        .from('profiles')
-        .select('id, full_name, role, van_code, active')
-        .eq('id', userId)
-        .single();
-      if (error || !data) throw new Error('Usuario autenticado, pero sin fila en public.profiles.');
-      currentProfile = data;
-      el('profileInfo').textContent = `${data.full_name} · Rol: ${data.role}${data.van_code ? ' · Furgón: ' + data.van_code : ''}`;
+    async function flushSyncQueue() {
+      if (!sb || !isOnline || state.syncQueue.length === 0) return;
+      const pending = [...state.syncQueue];
+      for (const op of pending) {
+        if (op.kind === 'movement') {
+          const { error } = await sb.from('stock_movements').upsert(op.payload, { onConflict: 'operation_id' });
+          if (error) return;
+        }
+      }
+      state.syncQueue = [];
+      saveState();
+      showToast(`Sincronizadas ${pending.length} operaciones con Supabase.`, 'success');
     }
 
-    async function loadMovements() {
-      const { data, error } = await sb
-        .from('inventory_movements')
-        .select('id, erp, movement_type, qty_delta, created_at')
-        .order('created_at', { ascending: false })
-        .limit(20);
-      if (error) return;
-      el('movementsList').innerHTML = (data || []).map((m) => `
-        <li class="py-2 flex justify-between">
-          <span><strong>${m.erp}</strong> · ${m.movement_type || 'MOV'}</span>
-          <span class="font-mono">${m.qty_delta > 0 ? '+' + m.qty_delta : m.qty_delta}</span>
-        </li>
-      `).join('') || '<li class="py-2 text-slate-400">Sin movimientos todavía.</li>';
+    async function hydrateFromSupabase() {
+      if (!sb || !currentUser) return;
+      const [{ data: profiles }, { data: catalog }, { data: movements }] = await Promise.all([
+        sb.from('profiles').select('id, full_name, email, role, van_code, active'),
+        sb.from('catalog_items').select('erp, category, description, base_qty, is_lock'),
+        sb.from('stock_movements').select('*').order('created_at', { ascending: false }).limit(200)
+      ]);
+      if (profiles?.length) {
+        state.users = profiles.map(p => ({
+          id: p.id, fullName: p.full_name, email: p.email, role: p.role, vanCode: p.van_code || 'FUR-MPA', active: p.active !== false
+        }));
+      }
+      if (catalog?.length) {
+        state.catalog = catalog.map(c => ({
+          erp: c.erp, category: c.category, description: c.description, baseQty: c.base_qty ?? 0, isLock: !!c.is_lock
+        }));
+      }
+      if (movements?.length) {
+        const mapped = movements.map(m => ({
+          id: m.id, operationId: m.operation_id, techId: m.tech_id, erp: m.erp, type: m.type,
+          qtyDelta: m.qty_delta, stockBefore: m.stock_before ?? 0, stockAfter: m.stock_after ?? 0,
+          ot: m.ot || '', source: m.source || 'SUPABASE', notes: m.notes || '',
+          date: (m.created_at || getTodayISO()).slice(0, 10),
+          timestamp: new Date(m.created_at || Date.now()).toLocaleString('es-ES', { timeZone: 'Europe/Madrid' }),
+          createdBy: m.created_by || 'Supabase'
+        }));
+        const existingOps = new Set(state.movements.map(x => x.operationId));
+        mapped.forEach(m => { if (!existingOps.has(m.operationId)) state.movements.push(m); });
+      }
+      saveState();
+      render();
     }
 
-    function startRealtime() {
-      if (realtimeChannel) sb.removeChannel(realtimeChannel);
-      realtimeChannel = sb
-        .channel('stock-mpa-live')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory_movements' }, () => loadMovements())
+    function subscribeRealtime() {
+      if (!sb || realtimeChannel) return;
+      realtimeChannel = sb.channel('stock-mpa-realtime')
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'stock_movements' }, () => {
+          hydrateFromSupabase();
+        })
         .subscribe();
     }
 
-    async function flushQueue() {
-      if (!navigator.onLine || !currentProfile) return;
-      const queue = getQueue();
-      if (!queue.length) return;
-      const remaining = [];
-      for (const item of queue) {
-        const { error } = await sb.from('inventory_movements').insert(item);
-        if (error) remaining.push(item);
-      }
-      setQueue(remaining);
-      await loadMovements();
+    function getBaseQty(techId, erp) {
+      if (state.stockBase[techId] && typeof state.stockBase[techId][erp] === 'number') return state.stockBase[techId][erp];
+      const item = getCatalogItem(erp);
+      return item ? item.baseQty : 0;
+    }
+    function getCurrentQty(techId, erp) {
+      const base = getBaseQty(techId, erp);
+      const deltaSum = state.movements.filter(m => m.techId === techId && m.erp === erp).reduce((acc, m) => acc + m.qtyDelta, 0);
+      return base + deltaSum;
+    }
+    function getCatalogItem(erp) { return state.catalog.find(c => c.erp === erp); }
+    function getTechName(techId) {
+      const u = state.users.find(x => x.id === techId);
+      return u ? `${u.fullName} (${u.vanCode})` : techId;
+    }
+    function addAudit(action, targetTech, erp, details) {
+      state.auditLogs.unshift({ id: generateId('aud'), timestamp: nowMadridString(), actorName: currentUser?.fullName || 'Sistema', action, targetTech, erp, details });
     }
 
-    function showApp(loggedIn) {
-      el('loginCard').classList.toggle('hidden', loggedIn);
-      el('appSection').classList.toggle('hidden', !loggedIn);
-      el('logoutBtn').classList.toggle('hidden', !loggedIn);
-      updateStatus();
-    }
-
-    el('loginForm').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      el('loginError').classList.add('hidden');
-      const { data, error } = await sb.auth.signInWithPassword({
-        email: el('emailInput').value.trim(),
-        password: el('passwordInput').value
-      });
-      if (error) {
-        el('loginError').textContent = error.message;
-        el('loginError').classList.remove('hidden');
-        return;
-      }
-      try {
-        await loadProfile(data.user.id);
-        showApp(true);
-        await flushQueue();
-        await loadMovements();
-        startRealtime();
-      } catch (err) {
-        el('loginError').textContent = err.message;
-        el('loginError').classList.remove('hidden');
-      }
-    });
-
-    el('movementForm').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      if (!currentProfile) return;
-      const qtyDelta = Number(el('deltaInput').value);
-      const payload = {
-        technician_id: currentProfile.id,
-        created_by: currentProfile.id,
-        erp: el('erpInput').value.trim(),
-        movement_type: qtyDelta < 0 ? 'CONSUMO' : 'AJUSTE',
-        qty_delta: qtyDelta,
-        stock_before: 0,
-        stock_after: 0,
-        source: 'PWA_OFFLINE_QUEUE'
+    async function recordMovement({ techId, erp, type, qtyDelta, ot = '', source = 'MANUAL', notes = '', operationId = null }) {
+      const opId = operationId || generateId('op');
+      if (state.movements.some(m => m.operationId === opId)) return { duplicated: true };
+      const stockBefore = getCurrentQty(techId, erp);
+      const stockAfter = stockBefore + qtyDelta;
+      const mov = {
+        id: generateId('mov'), operationId: opId, techId, erp, type, qtyDelta, stockBefore, stockAfter,
+        ot: ot.trim().toUpperCase(), source, notes: notes.trim(), date: getTodayISO(),
+        timestamp: nowMadridString(), createdBy: currentUser?.fullName || 'Sistema'
       };
-      if (!navigator.onLine) {
-        setQueue([...getQueue(), payload]);
-        el('movementForm').reset();
-        return;
-      }
-      const { error } = await sb.from('inventory_movements').insert(payload);
-      if (error) {
-        setQueue([...getQueue(), payload]);
+      state.movements.unshift(mov);
+      const sbPayload = {
+        operation_id: opId, tech_id: techId, erp, type, qty_delta: qtyDelta,
+        stock_before: stockBefore, stock_after: stockAfter, ot: mov.ot, source, notes: mov.notes, created_by: mov.createdBy
+      };
+      if (sb && isOnline) {
+        const { error } = await sb.from('stock_movements').upsert(sbPayload, { onConflict: 'operation_id' });
+        if (error) state.syncQueue.push({ kind: 'movement', payload: sbPayload });
       } else {
-        await loadMovements();
+        state.syncQueue.push({ kind: 'movement', payload: sbPayload });
       }
-      el('movementForm').reset();
-    });
+      return { duplicated: false, mov };
+    }
 
-    el('syncBtn').addEventListener('click', flushQueue);
-    window.addEventListener('online', () => { updateStatus(); flushQueue(); });
-    window.addEventListener('offline', updateStatus);
-
-    el('logoutBtn').addEventListener('click', async () => {
-      await sb.auth.signOut();
-      currentProfile = null;
-      if (realtimeChannel) sb.removeChannel(realtimeChannel);
-      showApp(false);
-    });
-
-    (async () => {
-      const { data } = await sb.auth.getSession();
-      if (data.session?.user) {
-        try {
-          await loadProfile(data.session.user.id);
-          showApp(true);
-          await flushQueue();
-          await loadMovements();
-          startRealtime();
-        } catch {
-          showApp(false);
-        }
-      } else {
-        showApp(false);
-      }
-    })();
-  </script>
-</body>
-</html>
+    function openEditBaseModal(erp) {
+      if (currentUser?.role !== 'STL') return;
+      editingBaseErp = erp;
+      const oldQty = getBaseQty(selectedTechFilter, erp);
+      document.getElementById('edit-base-subtitle').textContent = `${getTechName(selectedTechFilter)} · ${erp} (actual: ${oldQty})`;
+      document.getElementById('edit-base-qty').value = oldQty;
+      document.getElementById('edit-base-reason').value = '';
+      document.getElementById('edit-base-modal').classList.remove('hidden');
+    }
+    document.getElementById('edit-base-cancel').addEventListener('click', () => { document.getElementById('edit-base-modal').classList.add('hidden'); editingBaseErp = null; });
+    document.getElementById('edit-base-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (!editingBaseErp || currentUser?.role !== 'STL') return;
+      const newQty = parseInt(document.getElementById('edit-base-qty').value, 10);
+      const reason = document.getElementById('edit-base-reason').value.trim();
+      const oldQty = getBaseQty(selectedTechFilter, editingBaseErp);
+      state.stockBase[selectedTechFilter] = state.stockBase[selectedTechFilter] || {};
+      state.stockBase[selectedTechFilter][editingBaseErp] = newQty;
+      addAudit('CAMBIO_STOCK_BASE', getTechName(selectedTechFilter), editingBaseErp, `${oldQty} → ${newQty}. Motivo: ${reason}`);
+      saveState();
+      document.getElementById('edit-base-modal').
