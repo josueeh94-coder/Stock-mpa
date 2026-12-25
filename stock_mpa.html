@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>STOCK MPA</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen p-4">
+  <div class="max-w-3xl mx-auto space-y-6">
+    <header class="flex items-center justify-between border-b border-slate-800 pb-4">
+      <div>
+        <h1 class="text-2xl font-bold tracking-tight">STOCK MPA</h1>
+        <p id="statusText" class="text-xs text-slate-400">Sin sesión · Cola offline: 0</p>
+      </div>
+      <button id="logoutBtn" class="hidden px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-sm">
+        Salir
+      </button>
+    </header>
+
+    <!-- LOGIN -->
+    <section id="loginCard" class="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
+      <h2 class="text-lg font-semibold">Iniciar sesión</h2>
+      <form id="loginForm" class="space-y-3">
+        <input id="emailInput" type="email" required placeholder="Correo (ej. josueeh94@gmail.com)"
+          class="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-sm" />
+        <input id="passwordInput" type="password" required placeholder="Contraseña"
+          class="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-sm" />
+        <button type="submit" class="w-full py-2.5 rounded bg-emerald-600 hover:bg-emerald-500 font-medium text-sm">
+          Entrar
+        </button>
+      </form>
+      <p id="loginError" class="text-sm text-rose-400 hidden"></p>
+    </section>
+
+    <!-- APP -->
+    <main id="appSection" class="hidden space-y-6">
+      <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-wrap gap-4 items-center justify-between">
+        <div>
+          <p class="text-xs text-slate-400">Usuario activo</p>
+          <p id="profileInfo" class="font-semibold"></p>
+        </div>
+        <button id="syncBtn" class="px-3 py-2 rounded bg-sky-600 hover:bg-sky-500 text-sm font-medium">
+          Sincronizar cola
+        </button>
+      </section>
+
+      <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+        <h2 class="font-semibold">Registrar movimiento</h2>
+        <form id="movementForm" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <input id="erpInput" required placeholder="Código ERP"
+            class="px-3 py-2 rounded bg-slate-950 border border-slate-700 text-sm" />
+          <input id="deltaInput" type="number" required placeholder="Delta (ej. -1 o 2)"
+            class="px-3 py-2 rounded bg-slate-950 border border-slate-700 text-sm" />
+          <button type="submit" class="px-3 py-2 rounded bg-emerald-600 hover:bg-emerald-500 text-sm font-medium">
+            Guardar
+          </button>
+        </form>
+      </section>
+
+      <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+        <h2 class="font-semibold">Últimos movimientos (Realtime)</h2>
+        <ul id="movementsList" class="divide-y divide-slate-800 text-sm"></ul>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const SUPABASE_URL = 'https://hxznsdlrvsshtskvsygu.supabase.co';
+    const SUPABASE_ANON_KEY = 'sb_publishable_vrKuJxxCMtwq5HmvxbS_YA_dpfqQLEk';
+    const QUEUE_KEY = 'stock_mpa_offline_queue_v1';
+
+    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    let currentProfile = null;
+    let realtimeChannel = null;
+
+    const el = (id) => document.getElementById(id);
+
+    function getQueue() {
+      try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]'); }
+      catch { return []; }
+    }
+
+    function setQueue(items) {
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(items));
+      updateStatus();
+    }
+
+    function updateStatus() {
+      const q = getQueue().length;
+      const online = navigator.onLine ? 'Online' : 'Offline';
+      const user = currentProfile ? `${currentProfile.full_name} (${currentProfile.role})` : 'Sin sesión';
+      el('statusText').textContent = `${online} · ${user} · Cola offline: ${q}`;
+    }
+
+    async function loadProfile(userId) {
+      const { data, error } = await sb
+        .from('profiles')
+        .select('id, full_name, role, van_code, active')
+        .eq('id', userId)
+        .single();
+      if (error || !data) throw new Error('Usuario autenticado, pero sin fila en public.profiles.');
+      currentProfile = data;
+      el('profileInfo').textContent = `${data.full_name} · Rol: ${data.role}${data.van_code ? ' · Furgón: ' + data.van_code : ''}`;
+    }
+
+    async function loadMovements() {
+      const { data, error } = await sb
+        .from('inventory_movements')
+        .select('id, erp, movement_type, qty_delta, created_at')
+        .order('created_at', { ascending: false })
+        .limit(20);
+      if (error) return;
+      el('movementsList').innerHTML = (data || []).map((m) => `
+        <li class="py-2 flex justify-between">
+          <span><strong>${m.erp}</strong> · ${m.movement_type || 'MOV'}</span>
+          <span class="font-mono">${m.qty_delta > 0 ? '+' + m.qty_delta : m.qty_delta}</span>
+        </li>
+      `).join('') || '<li class="py-2 text-slate-400">Sin movimientos todavía.</li>';
+    }
+
+    function startRealtime() {
+      if (realtimeChannel) sb.removeChannel(realtimeChannel);
+      realtimeChannel = sb
+        .channel('stock-mpa-live')
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory_movements' }, () => loadMovements())
+        .subscribe();
+    }
+
+    async function flushQueue() {
+      if (!navigator.onLine || !currentProfile) return;
+      const queue = getQueue();
+      if (!queue.length) return;
+      const remaining = [];
+      for (const item of queue) {
+        const { error } = await sb.from('inventory_movements').insert(item);
+        if (error) remaining.push(item);
+      }
+      setQueue(remaining);
+      await loadMovements();
+    }
+
+    function showApp(loggedIn) {
+      el('loginCard').classList.toggle('hidden', loggedIn);
+      el('appSection').classList.toggle('hidden', !loggedIn);
+      el('logoutBtn').classList.toggle('hidden', !loggedIn);
+      updateStatus();
+    }
+
+    el('loginForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      el('loginError').classList.add('hidden');
+      const { data, error } = await sb.auth.signInWithPassword({
+        email: el('emailInput').value.trim(),
+        password: el('passwordInput').value
+      });
+      if (error) {
+        el('loginError').textContent = error.message;
+        el('loginError').classList.remove('hidden');
+        return;
+      }
+      try {
+        await loadProfile(data.user.id);
+        showApp(true);
+        await flushQueue();
+        await loadMovements();
+        startRealtime();
+      } catch (err) {
+        el('loginError').textContent = err.message;
+        el('loginError').classList.remove('hidden');
+      }
+    });
+
+    el('movementForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!currentProfile) return;
+      const qtyDelta = Number(el('deltaInput').value);
+      const payload = {
+        technician_id: currentProfile.id,
+        created_by: currentProfile.id,
+        erp: el('erpInput').value.trim(),
+        movement_type: qtyDelta < 0 ? 'CONSUMO' : 'AJUSTE',
+        qty_delta: qtyDelta,
+        stock_before: 0,
+        stock_after: 0,
+        source: 'PWA_OFFLINE_QUEUE'
+      };
+      if (!navigator.onLine) {
+        setQueue([...getQueue(), payload]);
+        el('movementForm').reset();
+        return;
+      }
+      const { error } = await sb.from('inventory_movements').insert(payload);
+      if (error) {
+        setQueue([...getQueue(), payload]);
+      } else {
+        await loadMovements();
+      }
+      el('movementForm').reset();
+    });
+
+    el('syncBtn').addEventListener('click', flushQueue);
+    window.addEventListener('online', () => { updateStatus(); flushQueue(); });
+    window.addEventListener('offline', updateStatus);
+
+    el('logoutBtn').addEventListener('click', async () => {
+      await sb.auth.signOut();
+      currentProfile = null;
+      if (realtimeChannel) sb.removeChannel(realtimeChannel);
+      showApp(false);
+    });
+
+    (async () => {
+      const { data } = await sb.auth.getSession();
+      if (data.session?.user) {
+        try {
+          await loadProfile(data.session.user.id);
+          showApp(true);
+          await flushQueue();
+          await loadMovements();
+          startRealtime();
+        } catch {
+          showApp(false);
+        }
+      } else {
+        showApp(false);
+      }
+    })();
+  </script>
+</body>
+</html>
