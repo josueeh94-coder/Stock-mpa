@@ -4,9 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#facc15" />
-  <title>Stock MPA - Gestión de Inventario</title>
+  <title>STOCK MPA - Gestión de Inventario</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -55,8 +56,8 @@
 
   <div id="app" class="flex-1 flex flex-col"></div>
 
-  <footer class="bg-gray-800 text-gray-200 text-center py-4 px-4 mt-auto">
-    <p class="text-xs font-medium tracking-wide">Stock MPA creado por Josue Crespo Blanco</p>
+  <footer class="bg-gray-800 text-gray-200 text-center py-7 px-4 mt-auto">
+    <p class="text-sm font-semibold tracking-wide">STOCK MPA creado por Josue Crespo Blanco</p>
   </footer>
 
   <script>
@@ -186,7 +187,6 @@
     let state = loadState();
     let currentUser = null;
     let currentView = 'home';
-    let movementMode = 'INSTALACION';
     let isOnline = navigator.onLine;
     let searchQuery = '';
     let selectedMonthFilter = getCurrentMonthKey();
@@ -194,6 +194,12 @@
     let editingBaseErp = null;
     let realtimeChannel = null;
     let isSyncingCatalog = false;
+
+    let albaranPhotoName = '';
+    let ocrStatusText = '';
+    let ocrRawText = '';
+    let ocrDetectedItems = [];
+    let ocrBusy = false;
 
     function showToast(message, type = 'info') {
       const container = document.getElementById('toast-container');
@@ -208,18 +214,6 @@
       el.textContent = message;
       container.appendChild(el);
       setTimeout(() => el.remove(), 3500);
-    }
-
-    function askConfirm(title, message, onConfirm) {
-      const modal = document.getElementById('confirm-modal');
-      document.getElementById('confirm-title').textContent = title;
-      document.getElementById('confirm-message').textContent = message;
-      modal.classList.remove('hidden');
-      const okBtn = document.getElementById('confirm-ok-btn');
-      const cancelBtn = document.getElementById('confirm-cancel-btn');
-      const cleanup = () => { modal.classList.add('hidden'); okBtn.onclick = null; cancelBtn.onclick = null; };
-      okBtn.onclick = () => { cleanup(); onConfirm(); };
-      cancelBtn.onclick = cleanup;
     }
 
     function downloadCSV(filename, headers, rows) {
@@ -244,13 +238,13 @@
       const targetTechs = currentUser?.role === 'STL'
         ? (selectedTechFilter === 'ALL' ? techs : techs.filter(t => t.id === selectedTechFilter))
         : [currentUser];
-
       const rows = [];
       targetTechs.forEach(tech => {
         state.catalog.forEach(item => {
-          const base = getBaseQty(tech.id, item.erp);
-          const actual = getCurrentQty(tech.id, item.erp);
-          rows.push([tech.fullName, tech.vanCode, item.category, item.erp, item.description, base, actual, item.isLock ? 'SI' : 'NO']);
+          rows.push([
+            tech.fullName, tech.vanCode, item.category, item.erp, item.description,
+            getBaseQty(tech.id, item.erp), getCurrentQty(tech.id, item.erp), item.isLock ? 'SI' : 'NO'
+          ]);
         });
       });
       downloadCSV(`stock_mpa_inventarios_${getTodayISO()}.csv`,
@@ -332,7 +326,7 @@
         ]);
 
         if (profilesRes.data?.length) {
-          state.users = profilesRes.data.map(p => ({
+          const remoteUsers = profilesRes.data.map(p => ({
             id: p.id,
             fullName: p.full_name || p.email || 'Usuario',
             email: p.email || '',
@@ -340,6 +334,8 @@
             vanCode: p.van_code || (p.role === 'STL' ? 'STL-MPA' : 'FUR-MPA'),
             active: p.active !== false
           }));
+          const localOnly = state.users.filter(u => u.localOnly && !remoteUsers.some(r => r.email && r.email === u.email));
+          state.users = [...remoteUsers, ...localOnly];
           const mine = state.users.find(u => u.id === currentUser.id);
           if (mine) currentUser = { ...currentUser, ...mine };
         }
@@ -389,7 +385,14 @@
     function getTechUsers() {
       const list = state.users.filter(u => u.role === 'TECH');
       if (list.length) return list;
-      return currentUser?.role === 'TECH' ? [currentUser] : [];
+      return currentUser ? [currentUser] : [];
+    }
+    function getTransferEndpoints() {
+      const map = new Map();
+      if (currentUser) map.set(currentUser.id, { id: currentUser.id, fullName: currentUser.fullName, vanCode: currentUser.vanCode || 'STL-MPA' });
+      state.users.forEach(u => map.set(u.id, { id: u.id, fullName: u.fullName, vanCode: u.vanCode || 'FUR-MPA' }));
+      map.set('ALMACEN-MPA', { id: 'ALMACEN-MPA', fullName: 'Almacén / Reserva', vanCode: 'ALM-MPA' });
+      return Array.from(map.values());
     }
     function getCatalogItem(erp) { return state.catalog.find(c => c.erp === erp); }
     function getBaseQty(techId, erp) {
@@ -440,6 +443,64 @@
       return { duplicated: false, mov };
     }
 
+    function parseAlbaranText(rawText) {
+      const clean = String(rawText || '').replace(/\s+/g, ' ');
+      const catalogByErp = new Map(state.catalog.map(c => [c.erp, c]));
+      const found = [];
+      const seen = new Set();
+      const erpMatches = clean.match(/\b\d{4}\s*-\s*\d{5,6}\b/g) || [];
+      for (const rawMatch of erpMatches) {
+        const erp = rawMatch.replace(/\s+/g, '');
+        if (seen.has(erp)) continue;
+        const cat = catalogByErp.get(erp);
+        if (!cat) continue;
+        seen.add(erp);
+        const idx = clean.indexOf(rawMatch);
+        const snippet = clean.slice(idx + rawMatch.length, idx + rawMatch.length + 45);
+        const qtyMatch = snippet.match(/\b([1-9]\d?)\b/);
+        const qty = qtyMatch ? Math.min(99, parseInt(qtyMatch[1], 10)) : 1;
+        found.push({ erp: cat.erp, description: cat.description.split('@')[0].trim(), qty, checked: true });
+      }
+      return found;
+    }
+
+    async function runAlbaranOCR(file) {
+      if (!file) return;
+      if (!window.Tesseract) {
+        showToast('No se cargó Tesseract.js (revisa conexión).', 'error');
+        return;
+      }
+      ocrBusy = true;
+      ocrStatusText = 'Leyendo texto de la foto...';
+      ocrRawText = '';
+      ocrDetectedItems = [];
+      render();
+      try {
+        const worker = await Tesseract.createWorker('spa+eng', 1, {
+          logger: (m) => {
+            if (m.status === 'recognizing text' && typeof m.progress === 'number') {
+              ocrStatusText = `Transcribiendo... ${Math.round(m.progress * 100)}%`;
+              const statusEl = document.getElementById('ocr-status-label');
+              if (statusEl) statusEl.textContent = ocrStatusText;
+            }
+          }
+        });
+        const { data } = await worker.recognize(file);
+        await worker.terminate();
+        ocrRawText = (data?.text || '').trim();
+        ocrDetectedItems = parseAlbaranText(ocrRawText);
+        ocrStatusText = ocrDetectedItems.length
+          ? `Detectados ${ocrDetectedItems.length} ítem(s) del catálogo.`
+          : 'Texto transcrito, pero no se reconocieron ERPs del catálogo.';
+      } catch (err) {
+        ocrStatusText = `Error en OCR: ${err?.message || err}`;
+        showToast('No se pudo transcribir la foto.', 'error');
+      } finally {
+        ocrBusy = false;
+        render();
+      }
+    }
+
     function openEditBaseModal(erp, targetTechId = null) {
       if (currentUser?.role !== 'STL') return;
       const techId = targetTechId || (selectedTechFilter !== 'ALL' ? selectedTechFilter : (getTechUsers()[0]?.id || currentUser.id));
@@ -481,12 +542,8 @@
       if (error) return showToast(`Error de acceso: ${error.message}`, 'error');
       const user = data.user;
       currentUser = {
-        id: user.id,
-        email: user.email,
-        fullName: user.user_metadata?.full_name || user.email,
-        role: 'TECH',
-        vanCode: 'FUR-MPA',
-        active: true
+        id: user.id, email: user.email, fullName: user.user_metadata?.full_name || user.email,
+        role: 'TECH', vanCode: 'FUR-MPA', active: true
       };
       currentView = 'home';
       await hydrateFromSupabase();
@@ -502,15 +559,28 @@
       render();
     }
 
+    async function addProfileFromSTL({ fullName, email, role, vanCode }) {
+      const cleanName = fullName.trim();
+      const cleanEmail = email.trim().toLowerCase();
+      const cleanVan = (vanCode || (role === 'STL' ? 'STL-MPA' : 'FUR-MPA')).trim().toUpperCase();
+      const newProfile = {
+        id: generateId('usr'), fullName: cleanName, email: cleanEmail, role, vanCode: cleanVan, active: true, localOnly: true
+      };
+      state.users.unshift(newProfile);
+      addAudit('ALTA_USUARIO_PERFIL', cleanName, cleanVan, `${role} (${cleanEmail})`);
+      saveState();
+      showToast('Perfil añadido en la app (pendiente de Auth real para login).', 'warning');
+      render();
+    }
+
     async function updateProfileRow(userId, patch) {
       state.users = state.users.map(u => u.id === userId ? { ...u, ...patch } : u);
       if (currentUser?.id === userId) currentUser = { ...currentUser, ...patch };
       saveState();
-      if (sb && isOnline) {
+      const target = state.users.find(u => u.id === userId);
+      if (sb && isOnline && target && !target.localOnly) {
         const { error } = await sb.from('profiles').update({
-          role: patch.role,
-          van_code: patch.vanCode,
-          active: patch.active
+          role: patch.role, van_code: patch.vanCode, active: patch.active
         }).eq('id', userId);
         if (error) showToast(`Perfil local OK, Supabase: ${error.message}`, 'warning');
         else showToast('Perfil actualizado en Supabase.', 'success');
@@ -524,17 +594,12 @@
 
     function renderHeader() {
       return `
-        <header class="bg-yellow-400 text-gray-900 px-4 py-3.5 shadow-sm">
-          <div class="max-w-5xl mx-auto flex items-center justify-between gap-3">
-            <div class="min-w-0">
-              <h1 class="text-xl font-extrabold tracking-tight leading-tight">Stock MPA</h1>
-              ${currentUser
-                ? `<p class="text-xs font-semibold text-gray-900/85 truncate">${escapeHTML(currentUser.fullName)} · ${escapeHTML(currentUser.vanCode || 'SIN-FUR')} (${escapeHTML(currentUser.role)})</p>`
-                : `<p class="text-xs font-semibold text-gray-900/85">Supabase Auth + RLS + Offline-first</p>`}
-            </div>
+        <header class="bg-yellow-400 text-gray-900 px-4 py-4 shadow-sm">
+          <div class="max-w-5xl mx-auto relative flex items-center justify-center min-h-[44px]">
+            <h1 class="text-xl sm:text-2xl font-extrabold tracking-wider uppercase text-center">STOCK MPA</h1>
             ${currentUser ? `
-              <div class="flex items-center gap-2 shrink-0">
-                <span class="px-3 py-1.5 rounded-full text-xs font-bold ${isOnline ? 'bg-green-700 text-white' : 'bg-red-700 text-white'}">
+              <div class="absolute right-0 flex items-center gap-2">
+                <span class="hidden sm:inline-block px-3 py-1.5 rounded-full text-xs font-bold ${isOnline ? 'bg-green-700 text-white' : 'bg-red-700 text-white'}">
                   ${isOnline ? 'Conectado' : 'Offline'}
                 </span>
                 <button onclick="handleLogout()" class="px-3.5 py-1.5 rounded-full text-xs font-bold bg-gray-900 text-white hover:bg-gray-800">
@@ -587,7 +652,7 @@
 
       const quickCards = [
         { view: 'stock', title: 'Mi stock', desc: 'ERP, base y actual' },
-        { view: 'receive', title: 'Recibir material', desc: 'Foto albarán / entrada' },
+        { view: 'receive', title: 'Recibir material', desc: 'Foto albarán / OCR' },
         { view: 'install', title: 'Instalaciones', desc: 'OT multi-referencia' },
         { view: 'addon', title: 'ADDON', desc: 'Venta y comisión' },
         { view: 'uninstall', title: 'Desinstalaciones', desc: 'Retirar material' },
@@ -599,43 +664,22 @@
 
       return `
         <div class="grid grid-cols-2 gap-3 mb-6">
-          <div class="bg-white border border-gray-200 rounded-2xl p-4">
-            <p class="text-xs font-semibold text-gray-500">Referencias</p>
-            <p class="text-3xl font-extrabold text-gray-900 mt-1">${state.catalog.length}</p>
-          </div>
-          <div class="bg-white border border-gray-200 rounded-2xl p-4">
-            <p class="text-xs font-semibold text-gray-500">Stock actual</p>
-            <p class="text-3xl font-extrabold text-gray-900 mt-1">${totalStock}</p>
-          </div>
-          <div class="bg-white border border-gray-200 rounded-2xl p-4">
-            <p class="text-xs font-semibold text-gray-500">Bajo mínimos</p>
-            <p class="text-3xl font-extrabold text-red-600 mt-1">${lowMinCount}</p>
-          </div>
-          <div class="bg-white border border-gray-200 rounded-2xl p-4">
-            <p class="text-xs font-semibold text-gray-500">Devoluciones pend.</p>
-            <p class="text-3xl font-extrabold text-gray-900 mt-1">${pendingReturns}</p>
-          </div>
-          <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4">
-            <p class="text-xs font-semibold text-gray-700">ADDON mes</p>
-            <p class="text-3xl font-extrabold text-gray-900 mt-1">${monthAddons.reduce((s, a) => s + a.qty, 0)}</p>
-          </div>
-          <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4">
-            <p class="text-xs font-semibold text-gray-700">Acumulado (€)</p>
-            <p class="text-3xl font-extrabold text-gray-900 mt-1">${monthTotalEur} €</p>
-          </div>
+          <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Referencias</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${state.catalog.length}</p></div>
+          <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Stock actual</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${totalStock}</p></div>
+          <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Bajo mínimos</p><p class="text-3xl font-extrabold text-red-600 mt-1">${lowMinCount}</p></div>
+          <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Devoluciones pend.</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${pendingReturns}</p></div>
+          <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-700">ADDON mes</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${monthAddons.reduce((s, a) => s + a.qty, 0)}</p></div>
+          <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-700">Acumulado (€)</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${monthTotalEur} €</p></div>
         </div>
-
         <h2 class="text-lg font-extrabold text-gray-900 mb-3">Accesos rápidos</h2>
         <div class="grid grid-cols-2 gap-3 mb-6">
           ${quickCards.map(card => `
-            <button onclick="currentView='${card.view}'; render();"
-              class="text-left bg-white border border-gray-200 rounded-2xl p-4 hover:border-yellow-400 transition">
+            <button onclick="currentView='${card.view}'; render();" class="text-left bg-white border border-gray-200 rounded-2xl p-4 hover:border-yellow-400 transition">
               <p class="text-base font-extrabold text-gray-900">${card.title}</p>
               <p class="text-xs text-gray-500 mt-1">${card.desc}</p>
             </button>
           `).join('')}
         </div>
-
         <div class="bg-white border border-gray-200 rounded-2xl p-4">
           <div class="flex items-center justify-between mb-2">
             <h3 class="text-base font-extrabold text-gray-900">Últimos movimientos</h3>
@@ -659,17 +703,11 @@
       return `
         <button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>
         <h2 class="text-xl font-extrabold mb-3">Mi stock</h2>
-        <input type="text" value="${escapeHTML(searchQuery)}" oninput="searchQuery=this.value; render();" placeholder="Buscar ERP o descripción..."
-          class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm mb-4" />
+        <input type="text" value="${escapeHTML(searchQuery)}" oninput="searchQuery=this.value; render();" placeholder="Buscar ERP o descripción..." class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm mb-4" />
         <div class="bg-white border border-gray-200 rounded-2xl overflow-hidden">
           <table class="w-full text-sm">
             <thead class="bg-gray-50 text-xs uppercase text-gray-600">
-              <tr>
-                <th class="text-left p-3">ERP</th>
-                <th class="text-left p-3">Descripción</th>
-                <th class="text-right p-3">Base</th>
-                <th class="text-right p-3">Actual</th>
-              </tr>
+              <tr><th class="text-left p-3">ERP</th><th class="text-left p-3">Descripción</th><th class="text-right p-3">Base</th><th class="text-right p-3">Actual</th></tr>
             </thead>
             <tbody>
               ${rows.map(item => {
@@ -692,33 +730,52 @@
 
     function renderMovementForm(mode) {
       const titles = {
-        receive: ['Recibir material', 'ENTRADA', 1, 'Confirmar entrada'],
-        install: ['Registrar instalación', 'INSTALACION', -1, 'Confirmar instalación'],
-        uninstall: ['Registrar desinstalación', 'DESINSTALACION', 1, 'Confirmar desinstalación']
+        receive: ['Recibir material', 'Confirmar entrada'],
+        install: ['Registrar instalación', 'Confirmar instalación'],
+        uninstall: ['Registrar desinstalación', 'Confirmar desinstalación']
       };
-      const [title, type, sign, btnText] = titles[mode];
+      const [title, btnText] = titles[mode];
       return `
         <button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>
         <h2 class="text-xl font-extrabold mb-3">${title}</h2>
         <form id="tech-mov-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4">
-          <div>
-            <label class="block text-sm font-bold mb-1">Número de OT / Albarán</label>
-            <input name="ot" placeholder="Ej. OT-9050" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-          </div>
-          <div>
-            <label class="block text-sm font-bold mb-1">Material ERP</label>
-            <select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
-              ${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 38))} (Stock: ${getCurrentQty(currentUser.id, c.erp)})</option>`).join('')}
-            </select>
-          </div>
-          <div>
-            <label class="block text-sm font-bold mb-1">Cantidad</label>
-            <input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-          </div>
-          <div>
-            <label class="block text-sm font-bold mb-1">Observaciones</label>
-            <input name="notes" placeholder="Opcional" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-          </div>
+          ${mode === 'receive' ? `
+            <div class="bg-yellow-50 border border-yellow-200 rounded-xl p-3.5 space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <label class="block text-xs font-extrabold uppercase text-gray-800">Foto de albarán (OCR local)</label>
+                ${albaranPhotoName ? `<span class="text-xs font-semibold text-gray-700 truncate max-w-[180px]">${escapeHTML(albaranPhotoName)}</span>` : ''}
+              </div>
+              <input id="albaran-photo-input" type="file" accept="image/*" capture="environment" ${ocrBusy ? 'disabled' : ''} class="block w-full text-xs text-gray-700" />
+              ${ocrStatusText ? `<p id="ocr-status-label" class="text-xs font-bold text-gray-800">${escapeHTML(ocrStatusText)}</p>` : ''}
+              ${ocrDetectedItems.length > 0 ? `
+                <div class="bg-white border border-gray-200 rounded-xl p-3 space-y-2">
+                  <p class="text-xs font-extrabold text-gray-900">Ítems detectados (marca y ajusta cantidad):</p>
+                  ${ocrDetectedItems.map((it, idx) => `
+                    <div class="flex items-center justify-between gap-2 text-xs border-t border-gray-100 pt-2">
+                      <label class="flex items-center gap-2 min-w-0 flex-1">
+                        <input type="checkbox" ${it.checked ? 'checked' : ''} onchange="ocrDetectedItems[${idx}].checked = this.checked;" />
+                        <span class="truncate"><strong>${escapeHTML(it.erp)}</strong> · ${escapeHTML(it.description)}</span>
+                      </label>
+                      <input type="number" min="1" value="${it.qty}" onchange="ocrDetectedItems[${idx}].qty = Math.max(1, parseInt(this.value, 10) || 1);" class="w-16 px-2 py-1 rounded-lg border border-gray-300 text-right font-bold" />
+                    </div>
+                  `).join('')}
+                  <button type="button" id="apply-ocr-items-btn" class="w-full mt-2 py-2.5 rounded-xl bg-gray-900 text-white text-xs font-extrabold hover:bg-gray-800">
+                    Añadir ítems seleccionados a entrada
+                  </button>
+                </div>
+              ` : ''}
+              ${ocrRawText ? `
+                <details class="text-xs">
+                  <summary class="font-bold text-gray-700 cursor-pointer">Ver transcripción completa</summary>
+                  <pre class="mt-2 p-2.5 bg-white border border-gray-200 rounded-lg whitespace-pre-wrap text-[11px] text-gray-700">${escapeHTML(ocrRawText)}</pre>
+                </details>
+              ` : ''}
+            </div>
+          ` : ''}
+          <div><label class="block text-sm font-bold mb-1">Número de OT / Albarán</label><input name="ot" placeholder="Ej. OT-9050" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
+          <div><label class="block text-sm font-bold mb-1">Material ERP</label><select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 38))} (Stock: ${getCurrentQty(currentUser.id, c.erp)})</option>`).join('')}</select></div>
+          <div><label class="block text-sm font-bold mb-1">Cantidad</label><input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
+          <div><label class="block text-sm font-bold mb-1">Observaciones</label><input name="notes" placeholder="Opcional" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
           <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">${btnText}</button>
         </form>
       `;
@@ -732,40 +789,18 @@
         <h2 class="text-xl font-extrabold mb-1">Registrar ADDON / Cerradura</h2>
         <p class="text-sm text-gray-600 mb-4">Tarifa actual: <strong>${state.settings.addonCommissionEur} €</strong> ADDON · <strong>${state.settings.lockCommissionEur} €</strong> Cerradura electrónica (separadas).</p>
         <form id="addon-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4">
-          ${currentUser.role === 'STL' ? `
-            <div>
-              <label class="block text-sm font-bold mb-1">Técnico</label>
-              <select name="techId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
-                ${techs.map(t => `<option value="${t.id}" ${t.id === defaultTech ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}
-              </select>
-            </div>
-          ` : `<input type="hidden" name="techId" value="${currentUser.id}" />`}
-          <div>
-            <label class="block text-sm font-bold mb-1">Número de OT</label>
-            <input name="ot" placeholder="Ej. OT-9050" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-          </div>
-          <div>
-            <label class="block text-sm font-bold mb-1">Fecha</label>
-            <input name="date" type="date" value="${getTodayISO()}" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-          </div>
-          <div>
-            <label class="block text-sm font-bold mb-1">Dispositivo vendido</label>
-            <select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
-              ${state.catalog.map(c => {
-                const tag = c.isLock ? 'CERRADURA' : 'ADDON';
-                const shortDesc = c.description.split('@')[0].trim().slice(0, 34);
-                return `<option value="${c.erp}">[${tag}] ${c.erp} — ${escapeHTML(shortDesc)} (${getCurrentQty(defaultTech, c.erp)} uds)</option>`;
-              }).join('')}
-            </select>
-          </div>
-          <div>
-            <label class="block text-sm font-bold mb-1">Cantidad</label>
-            <input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-          </div>
-          <div>
-            <label class="block text-sm font-bold mb-1">Observaciones</label>
-            <input name="notes" placeholder="Opcional" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-          </div>
+          ${currentUser.role === 'STL'
+            ? `<div><label class="block text-sm font-bold mb-1">Técnico</label><select name="techId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${techs.map(t => `<option value="${t.id}" ${t.id === defaultTech ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select></div>`
+            : `<input type="hidden" name="techId" value="${currentUser.id}" />`}
+          <div><label class="block text-sm font-bold mb-1">Número de OT</label><input name="ot" placeholder="Ej. OT-9050" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
+          <div><label class="block text-sm font-bold mb-1">Fecha</label><input name="date" type="date" value="${getTodayISO()}" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
+          <div><label class="block text-sm font-bold mb-1">Dispositivo vendido</label><select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${state.catalog.map(c => {
+            const tag = c.isLock ? 'CERRADURA' : 'ADDON';
+            const shortDesc = c.description.split('@')[0].trim().slice(0, 34);
+            return `<option value="${c.erp}">[${tag}] ${c.erp} — ${escapeHTML(shortDesc)} (${getCurrentQty(defaultTech, c.erp)} uds)</option>`;
+          }).join('')}</select></div>
+          <div><label class="block text-sm font-bold mb-1">Cantidad</label><input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
+          <div><label class="block text-sm font-bold mb-1">Observaciones</label><input name="notes" placeholder="Opcional" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
           <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Confirmar ADDON y calcular comisión</button>
         </form>
       `;
@@ -773,86 +808,38 @@
 
     function renderReturnsView() {
       const techs = getTechUsers();
-      const defaultTech = currentUser.role === 'STL' ? (techs[0]?.id || currentUser.id) : currentUser.id;
       return `
         ${currentUser.role === 'TECH' ? `<button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>` : ''}
         <h2 class="text-xl font-extrabold mb-3">Devoluciones</h2>
         <form id="return-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4 mb-5">
-          ${currentUser.role === 'STL' ? `
-            <div>
-              <label class="block text-sm font-bold mb-1">Técnico</label>
-              <select name="techId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
-                ${techs.map(t => `<option value="${t.id}">${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}
-              </select>
-            </div>
-          ` : `<input type="hidden" name="techId" value="${currentUser.id}" />`}
-          <div>
-            <label class="block text-sm font-bold mb-1">Material ERP</label>
-            <select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
-              ${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 42))}</option>`).join('')}
-            </select>
-          </div>
-          <div>
-            <label class="block text-sm font-bold mb-1">Cantidad a devolver</label>
-            <input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-          </div>
-          <div>
-            <label class="block text-sm font-bold mb-1">Motivo</label>
-            <input name="reason" required placeholder="Ej. Material averiado o sobrante" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-          </div>
+          ${currentUser.role === 'STL'
+            ? `<div><label class="block text-sm font-bold mb-1">Técnico</label><select name="techId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${techs.map(t => `<option value="${t.id}">${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select></div>`
+            : `<input type="hidden" name="techId" value="${currentUser.id}" />`}
+          <div><label class="block text-sm font-bold mb-1">Material ERP</label><select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 42))}</option>`).join('')}</select></div>
+          <div><label class="block text-sm font-bold mb-1">Cantidad a devolver</label><input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
+          <div><label class="block text-sm font-bold mb-1">Motivo</label><input name="reason" required placeholder="Ej. Material averiado o sobrante" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
           <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Registrar devolución</button>
         </form>
-        <div class="space-y-2">
-          ${state.returns.map(r => `
-            <div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between">
-              <div><strong>${escapeHTML(r.erp)}</strong> · ${r.qty} uds · ${escapeHTML(r.reason)}</div>
-              <span class="text-xs text-gray-500">${escapeHTML(r.date)}</span>
-            </div>
-          `).join('') || '<p class="text-sm text-gray-500">Sin devoluciones registradas.</p>'}
-        </div>
+        <div class="space-y-2">${state.returns.map(r => `<div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between"><div><strong>${escapeHTML(r.erp)}</strong> · ${r.qty} uds · ${escapeHTML(r.reason)}</div><span class="text-xs text-gray-500">${escapeHTML(r.date)}</span></div>`).join('') || '<p class="text-sm text-gray-500">Sin devoluciones registradas.</p>'}</div>
       `;
     }
 
     function renderTransfersView() {
-      const techs = getTechUsers();
+      const endpoints = getTransferEndpoints();
       return `
         ${currentUser.role === 'TECH' ? `<button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>` : ''}
-        <h2 class="text-xl font-extrabold mb-3">Traspasos entre furgonetas</h2>
+        <h2 class="text-xl font-extrabold mb-1">Traspasos entre furgonetas / almacén</h2>
+        <p class="text-xs text-gray-500 mb-3">Incluye <strong>Almacén / Reserva (ALM-MPA)</strong> para probar traspasos reales aunque aún no tengas técnicos dados de alta.</p>
         <form id="transfer-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4 mb-5">
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label class="block text-sm font-bold mb-1">Origen</label>
-              <select name="fromTechId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
-                ${techs.map(t => `<option value="${t.id}" ${t.id === currentUser.id ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}
-              </select>
-            </div>
-            <div>
-              <label class="block text-sm font-bold mb-1">Destino</label>
-              <select name="toTechId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
-                ${techs.map(t => `<option value="${t.id}">${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}
-              </select>
-            </div>
+            <div><label class="block text-sm font-bold mb-1">Origen</label><select name="fromTechId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${endpoints.map(t => `<option value="${t.id}" ${t.id === currentUser.id ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select></div>
+            <div><label class="block text-sm font-bold mb-1">Destino</label><select name="toTechId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${endpoints.map(t => `<option value="${t.id}" ${t.id === 'ALMACEN-MPA' ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select></div>
           </div>
-          <div>
-            <label class="block text-sm font-bold mb-1">Material ERP</label>
-            <select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
-              ${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 42))}</option>`).join('')}
-            </select>
-          </div>
-          <div>
-            <label class="block text-sm font-bold mb-1">Cantidad</label>
-            <input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-          </div>
+          <div><label class="block text-sm font-bold mb-1">Material ERP</label><select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 42))}</option>`).join('')}</select></div>
+          <div><label class="block text-sm font-bold mb-1">Cantidad</label><input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
           <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Confirmar traspaso</button>
         </form>
-        <div class="space-y-2">
-          ${state.transfers.map(t => `
-            <div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between">
-              <div><strong>${escapeHTML(t.erp)}</strong> · ${t.qty} uds · ${escapeHTML(t.fromTechId)} → ${escapeHTML(t.toTechId)}</div>
-              <span class="text-xs text-gray-500">${escapeHTML(t.date)}</span>
-            </div>
-          `).join('') || '<p class="text-sm text-gray-500">Sin traspasos registrados.</p>'}
-        </div>
+        <div class="space-y-2">${state.transfers.map(t => `<div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between"><div><strong>${escapeHTML(t.erp)}</strong> · ${t.qty} uds · ${escapeHTML(t.fromTechId)} → ${escapeHTML(t.toTechId)}</div><span class="text-xs text-gray-500">${escapeHTML(t.date)}</span></div>`).join('') || '<p class="text-sm text-gray-500">Sin traspasos registrados.</p>'}</div>
       `;
     }
 
@@ -860,24 +847,15 @@
       const weekKey = getISOWeek();
       const techs = getTechUsers();
       const targetTech = currentUser.role === 'STL' ? (selectedTechFilter !== 'ALL' ? selectedTechFilter : (techs[0]?.id || currentUser.id)) : currentUser.id;
-      const key = `${weekKey}_${targetTech}`;
-      const existing = state.weeklyForms[key];
+      const existing = state.weeklyForms[`${weekKey}_${targetTech}`];
       return `
         ${currentUser.role === 'TECH' ? `<button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>` : ''}
         <h2 class="text-xl font-extrabold mb-3">Formulario semanal (${weekKey})</h2>
         <form id="weekly-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4">
-          ${currentUser.role === 'STL' ? `
-            <div>
-              <label class="block text-sm font-bold mb-1">Técnico</label>
-              <select name="techId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
-                ${techs.map(t => `<option value="${t.id}" ${t.id === targetTech ? 'selected' : ''}>${escapeHTML(t.fullName)}</option>`).join('')}
-              </select>
-            </div>
-          ` : `<input type="hidden" name="techId" value="${currentUser.id}" />`}
-          <div>
-            <label class="block text-sm font-bold mb-1">Incidencias / Notas de furgoneta</label>
-            <textarea name="notes" rows="3" required placeholder="Estado de stock, herramientas o incidencias..." class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${escapeHTML(existing?.notes || '')}</textarea>
-          </div>
+          ${currentUser.role === 'STL'
+            ? `<div><label class="block text-sm font-bold mb-1">Técnico</label><select name="techId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${techs.map(t => `<option value="${t.id}" ${t.id === targetTech ? 'selected' : ''}>${escapeHTML(t.fullName)}</option>`).join('')}</select></div>`
+            : `<input type="hidden" name="techId" value="${currentUser.id}" />`}
+          <div><label class="block text-sm font-bold mb-1">Incidencias / Notas de furgoneta</label><textarea name="notes" rows="3" required placeholder="Estado de stock, herramientas o incidencias..." class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${escapeHTML(existing?.notes || '')}</textarea></div>
           <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Guardar cierre ${weekKey}</button>
         </form>
       `;
@@ -892,44 +870,36 @@
           <h2 class="text-xl font-extrabold">Comisiones ADDON</h2>
           <input type="month" value="${selectedMonthFilter}" onchange="selectedMonthFilter=this.value; render();" class="px-3 py-2 rounded-xl border border-gray-300 text-sm" />
         </div>
-        <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4 mb-4">
-          <p class="text-xs font-bold text-gray-700">Acumulado (${selectedMonthFilter})</p>
-          <p class="text-3xl font-extrabold text-gray-900">${totalEur} €</p>
-        </div>
-        <div class="space-y-2">
-          ${monthAddons.map(a => `
-            <div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between">
-              <div><strong>${escapeHTML(a.ot)}</strong> · ${escapeHTML(a.erp)} · ${a.qty} uds</div>
-              <span class="font-extrabold text-green-700">${a.totalEur} €</span>
-            </div>
-          `).join('') || '<p class="text-sm text-gray-500">Sin ADDON en este mes.</p>'}
-        </div>
+        <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4 mb-4"><p class="text-xs font-bold text-gray-700">Acumulado (${selectedMonthFilter})</p><p class="text-3xl font-extrabold text-gray-900">${totalEur} €</p></div>
+        <div class="space-y-2">${monthAddons.map(a => `<div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between"><div><strong>${escapeHTML(a.ot)}</strong> · ${escapeHTML(a.erp)} · ${a.qty} uds</div><span class="font-extrabold text-green-700">${a.totalEur} €</span></div>`).join('') || '<p class="text-sm text-gray-500">Sin ADDON en este mes.</p>'}</div>
       `;
     }
 
     function renderUsersView() {
       return `
         <h2 class="text-xl font-extrabold mb-1">Usuarios y perfiles</h2>
-        <p class="text-sm text-gray-600 mb-4">Edita rol, furgoneta y estado en <code>public.profiles</code>. Para crear contraseñas/cuentas nuevas, usa Supabase → Authentication → Users.</p>
+        <p class="text-sm text-gray-600 mb-4">Añade perfiles de técnico/STL y gestiona rol, furgoneta y estado. Para dar acceso con contraseña real, crea también la cuenta en Supabase → Authentication → Users (o conecta la Edge Function más adelante).</p>
+        <form id="add-user-form" class="bg-white border border-gray-200 rounded-2xl p-4 mb-5 space-y-3">
+          <h3 class="text-sm font-extrabold text-gray-900">Añadir perfil</h3>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <input name="fullName" required placeholder="Nombre completo" class="px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+            <input name="email" type="email" required placeholder="correo@empresa.com" class="px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+            <select name="role" class="px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm"><option value="TECH">TECH (Técnico)</option><option value="STL">STL (Coordinador)</option></select>
+            <input name="vanCode" placeholder="Furgoneta (ej. FUR-GIP-01)" class="px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+          </div>
+          <button type="submit" class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-yellow-400 text-gray-900 text-sm font-extrabold hover:bg-yellow-500">Añadir usuario</button>
+        </form>
         <div class="space-y-3">
           ${state.users.map(u => `
             <div class="bg-white border border-gray-200 rounded-2xl p-4 space-y-3">
               <div class="flex items-center justify-between">
-                <div>
-                  <p class="font-extrabold text-gray-900">${escapeHTML(u.fullName)}</p>
-                  <p class="text-xs text-gray-500">${escapeHTML(u.email || u.id)}</p>
-                </div>
+                <div><p class="font-extrabold text-gray-900">${escapeHTML(u.fullName)}</p><p class="text-xs text-gray-500">${escapeHTML(u.email || u.id)} ${u.localOnly ? '· Solo local (pendiente Auth)' : ''}</p></div>
                 <span class="text-xs font-bold px-2.5 py-1 rounded-full ${u.active ? 'bg-green-100 text-green-800' : 'bg-gray-200 text-gray-700'}">${u.active ? 'Activo' : 'Inactivo'}</span>
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <select onchange="updateProfileRow('${u.id}', { role: this.value, vanCode: '${escapeHTML(u.vanCode)}', active: ${u.active} })" class="px-3 py-2 rounded-xl border border-gray-300 text-sm">
-                  <option value="STL" ${u.role === 'STL' ? 'selected' : ''}>STL</option>
-                  <option value="TECH" ${u.role === 'TECH' ? 'selected' : ''}>TECH</option>
-                </select>
+                <select onchange="updateProfileRow('${u.id}', { role: this.value, vanCode: '${escapeHTML(u.vanCode)}', active: ${u.active} })" class="px-3 py-2 rounded-xl border border-gray-300 text-sm"><option value="STL" ${u.role === 'STL' ? 'selected' : ''}>STL</option><option value="TECH" ${u.role === 'TECH' ? 'selected' : ''}>TECH</option></select>
                 <input value="${escapeHTML(u.vanCode)}" onchange="updateProfileRow('${u.id}', { role: '${u.role}', vanCode: this.value, active: ${u.active} })" class="px-3 py-2 rounded-xl border border-gray-300 text-sm" placeholder="Furgoneta" />
-                <button onclick="updateProfileRow('${u.id}', { role: '${u.role}', vanCode: '${escapeHTML(u.vanCode)}', active: ${!u.active} })" class="px-3 py-2 rounded-xl border border-gray-300 text-sm font-bold">
-                  ${u.active ? 'Desactivar' : 'Activar'}
-                </button>
+                <button onclick="updateProfileRow('${u.id}', { role: '${u.role}', vanCode: '${escapeHTML(u.vanCode)}', active: ${!u.active} })" class="px-3 py-2 rounded-xl border border-gray-300 text-sm font-bold">${u.active ? 'Desactivar' : 'Activar'}</button>
               </div>
             </div>
           `).join('') || '<p class="text-sm text-gray-500">No hay perfiles cargados desde Supabase.</p>'}
@@ -944,39 +914,22 @@
       const rows = state.catalog.filter(c => !q || c.erp.toLowerCase().includes(q) || c.description.toLowerCase().includes(q));
       return `
         <div class="flex flex-col sm:flex-row gap-3 mb-4">
-          <select onchange="selectedTechFilter=this.value; render();" class="px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm bg-white">
-            ${techs.map(t => `<option value="${t.id}" ${t.id === targetTechId ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}
-          </select>
-          <input type="text" value="${escapeHTML(searchQuery)}" oninput="searchQuery=this.value; render();" placeholder="Buscar ERP o descripción..."
-            class="flex-1 px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm bg-white" />
+          <select onchange="selectedTechFilter=this.value; render();" class="px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm bg-white">${techs.map(t => `<option value="${t.id}" ${t.id === targetTechId ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select>
+          <input type="text" value="${escapeHTML(searchQuery)}" oninput="searchQuery=this.value; render();" placeholder="Buscar ERP o descripción..." class="flex-1 px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm bg-white" />
         </div>
         <div class="bg-white border border-gray-200 rounded-2xl overflow-hidden">
           <table class="w-full text-sm">
-            <thead class="bg-gray-50 text-xs uppercase text-gray-600">
-              <tr>
-                <th class="text-left p-3">ERP</th>
-                <th class="text-left p-3">Descripción</th>
-                <th class="text-right p-3">Base</th>
-                <th class="text-right p-3">Actual</th>
-                <th class="text-right p-3">Base STL</th>
-              </tr>
-            </thead>
+            <thead class="bg-gray-50 text-xs uppercase text-gray-600"><tr><th class="text-left p-3">ERP</th><th class="text-left p-3">Descripción</th><th class="text-right p-3">Base</th><th class="text-right p-3">Actual</th><th class="text-right p-3">Base STL</th></tr></thead>
             <tbody>
-              ${rows.map(item => {
-                const base = getBaseQty(targetTechId, item.erp);
-                const actual = getCurrentQty(targetTechId, item.erp);
-                return `
-                  <tr class="border-t border-gray-100">
-                    <td class="p-3 font-semibold whitespace-nowrap">${escapeHTML(item.erp)}</td>
-                    <td class="p-3">${escapeHTML(item.description)}</td>
-                    <td class="p-3 text-right font-bold">${base}</td>
-                    <td class="p-3 text-right font-extrabold">${actual}</td>
-                    <td class="p-3 text-right">
-                      <button onclick="openEditBaseModal('${item.erp}', '${targetTechId}')" class="px-2.5 py-1 rounded-lg bg-yellow-400 text-gray-900 text-xs font-bold">Editar</button>
-                    </td>
-                  </tr>
-                `;
-              }).join('')}
+              ${rows.map(item => `
+                <tr class="border-t border-gray-100">
+                  <td class="p-3 font-semibold whitespace-nowrap">${escapeHTML(item.erp)}</td>
+                  <td class="p-3">${escapeHTML(item.description)}</td>
+                  <td class="p-3 text-right font-bold">${getBaseQty(targetTechId, item.erp)}</td>
+                  <td class="p-3 text-right font-extrabold">${getCurrentQty(targetTechId, item.erp)}</td>
+                  <td class="p-3 text-right"><button onclick="openEditBaseModal('${item.erp}', '${targetTechId}')" class="px-2.5 py-1 rounded-lg bg-yellow-400 text-gray-900 text-xs font-bold">Editar</button></td>
+                </tr>
+              `).join('')}
             </tbody>
           </table>
         </div>
@@ -1005,16 +958,9 @@
       const teamAddons = getMonthAddons(monthKey);
       const teamEur = teamAddons.reduce((s, a) => s + a.totalEur, 0);
       const weekCompleted = techs.filter(t => state.weeklyForms[`${weekKey}_${t.id}`]).length;
-
       const tabs = [
-        ['home', 'Resumen'],
-        ['inventories', 'Inventarios'],
-        ['users', 'Usuarios'],
-        ['addon', 'ADDON'],
-        ['returns', 'Devoluciones'],
-        ['transfers', 'Traspasos'],
-        ['weekly', 'Forms'],
-        ['audit', 'Auditoría']
+        ['home', 'Resumen'], ['inventories', 'Inventarios'], ['users', 'Usuarios'], ['addon', 'ADDON'],
+        ['returns', 'Devoluciones'], ['transfers', 'Traspasos'], ['weekly', 'Forms'], ['audit', 'Auditoría']
       ];
 
       let body = '';
@@ -1028,27 +974,13 @@
       else {
         body = `
           <div class="grid grid-cols-2 gap-3 mb-5">
-            <div class="bg-white border border-gray-200 rounded-2xl p-4">
-              <p class="text-xs font-semibold text-gray-500">Técnicos</p>
-              <p class="text-3xl font-extrabold text-gray-900 mt-1">${techs.length}</p>
-            </div>
-            <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4">
-              <p class="text-xs font-semibold text-gray-700">ADDON equipo (${monthKey})</p>
-              <p class="text-2xl font-extrabold text-gray-900 mt-1">${teamAddons.reduce((s, a) => s + a.qty, 0)} <span class="text-base font-bold">(${teamEur} €)</span></p>
-            </div>
-            <div class="bg-white border border-gray-200 rounded-2xl p-4">
-              <p class="text-xs font-semibold text-gray-500">Devoluciones activas</p>
-              <p class="text-3xl font-extrabold text-gray-900 mt-1">${state.returns.length}</p>
-            </div>
-            <div class="bg-white border border-gray-200 rounded-2xl p-4">
-              <p class="text-xs font-semibold text-gray-500">Forms ${weekKey}</p>
-              <p class="text-3xl font-extrabold text-gray-900 mt-1">${weekCompleted} / ${techs.length}</p>
-            </div>
+            <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Técnicos</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${techs.length}</p></div>
+            <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-700">ADDON equipo (${monthKey})</p><p class="text-2xl font-extrabold text-gray-900 mt-1">${teamAddons.reduce((s, a) => s + a.qty, 0)} <span class="text-base font-bold">(${teamEur} €)</span></p></div>
+            <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Devoluciones activas</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${state.returns.length}</p></div>
+            <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Forms ${weekKey}</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${weekCompleted} / ${techs.length}</p></div>
           </div>
-
           <div class="bg-white border border-gray-200 rounded-2xl p-4 space-y-3">
-            <button onclick="syncCatalogToSupabase()" ${isSyncingCatalog ? 'disabled' : ''}
-              class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-yellow-400 text-gray-900 text-sm font-extrabold hover:bg-yellow-500 disabled:opacity-60">
+            <button onclick="syncCatalogToSupabase()" ${isSyncingCatalog ? 'disabled' : ''} class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-yellow-400 text-gray-900 text-sm font-extrabold hover:bg-yellow-500 disabled:opacity-60">
               ${isSyncingCatalog ? 'Sincronizando...' : 'Sincronizar 49 materiales a Supabase'}
             </button>
             <h3 class="text-base font-extrabold text-gray-900 pt-1">Exportaciones CSV (Excel compatible)</h3>
@@ -1065,10 +997,7 @@
       return `
         <div class="flex gap-2 overflow-x-auto no-scrollbar pb-2 mb-5">
           ${tabs.map(([id, label]) => `
-            <button onclick="currentView='${id}'; render();"
-              class="px-3.5 py-2 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap ${currentView === id ? 'bg-yellow-400 text-gray-900' : 'bg-white border border-gray-300 text-gray-700'}">
-              ${label}
-            </button>
+            <button onclick="currentView='${id}'; render();" class="px-3.5 py-2 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap ${currentView === id ? 'bg-yellow-400 text-gray-900' : 'bg-white border border-gray-300 text-gray-700'}">${label}</button>
           `).join('')}
         </div>
         ${body}
@@ -1084,6 +1013,39 @@
         });
       }
 
+      const photoInput = document.getElementById('albaran-photo-input');
+      if (photoInput) {
+        photoInput.addEventListener('change', async () => {
+          const file = photoInput.files?.[0];
+          albaranPhotoName = file ? file.name : '';
+          if (file) await runAlbaranOCR(file);
+          else render();
+        });
+      }
+
+      const applyOcrBtn = document.getElementById('apply-ocr-items-btn');
+      if (applyOcrBtn) {
+        applyOcrBtn.addEventListener('click', async () => {
+          const selected = ocrDetectedItems.filter(i => i.checked);
+          if (!selected.length) return showToast('Marca al menos un ítem detectado.', 'warning');
+          const form = document.getElementById('tech-mov-form');
+          const ot = (form ? new FormData(form).get('ot') : '') || '';
+          const baseNote = albaranPhotoName ? `OCR albarán: ${albaranPhotoName}` : 'OCR albarán';
+          for (const item of selected) {
+            await recordMovement({
+              techId: currentUser.id, erp: item.erp, type: 'ENTRADA',
+              qtyDelta: Math.max(1, parseInt(item.qty, 10) || 1), ot, source: 'OCR_ALBARAN', notes: baseNote
+            });
+          }
+          addAudit('ENTRADA_OCR', currentUser.id, `${selected.length} ERP`, `${baseNote} · OT ${ot || '-'}`);
+          saveState();
+          ocrDetectedItems = []; ocrRawText = ''; ocrStatusText = ''; albaranPhotoName = '';
+          showToast(`Añadidos ${selected.length} materiales al stock.`, 'success');
+          currentView = 'home';
+          render();
+        });
+      }
+
       const movForm = document.getElementById('tech-mov-form');
       if (movForm) {
         movForm.addEventListener('submit', async (e) => {
@@ -1092,17 +1054,26 @@
           const erp = fd.get('erp');
           const qty = Math.max(1, parseInt(fd.get('qty'), 10) || 1);
           const ot = fd.get('ot') || '';
-          const notes = fd.get('notes') || '';
-          const map = {
-            receive: ['ENTRADA', qty],
-            install: ['INSTALACION', -qty],
-            uninstall: ['DESINSTALACION', qty]
-          };
+          let notes = fd.get('notes') || '';
+          if (currentView === 'receive' && albaranPhotoName) {
+            notes = notes ? `${notes} · Foto: ${albaranPhotoName}` : `Foto: ${albaranPhotoName}`;
+          }
+          const map = { receive: ['ENTRADA', qty], install: ['INSTALACION', -qty], uninstall: ['DESINSTALACION', qty] };
           const [type, delta] = map[currentView] || ['MANUAL', qty];
           await recordMovement({ techId: currentUser.id, erp, type, qtyDelta: delta, ot, source: 'PWA', notes });
+          albaranPhotoName = '';
           showToast('Movimiento registrado.', 'success');
           currentView = 'home';
           render();
+        });
+      }
+
+      const addUserForm = document.getElementById('add-user-form');
+      if (addUserForm) {
+        addUserForm.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const fd = new FormData(addUserForm);
+          addProfileFromSTL({ fullName: fd.get('fullName'), email: fd.get('email'), role: fd.get('role'), vanCode: fd.get('vanCode') });
         });
       }
 
@@ -1121,11 +1092,7 @@
           const isLock = !!item?.isLock;
           const unitEur = isLock ? state.settings.lockCommissionEur : state.settings.addonCommissionEur;
           const totalEur = unitEur * qty;
-
-          state.addons.unshift({
-            id: generateId('add'), date, week: getISOWeek(date), techId, erp, qty,
-            isLock, unitCommissionEur: unitEur, totalEur, ot, notes, createdBy: currentUser.fullName
-          });
+          state.addons.unshift({ id: generateId('add'), date, week: getISOWeek(date), techId, erp, qty, isLock, unitCommissionEur: unitEur, totalEur, ot, notes, createdBy: currentUser.fullName });
           await recordMovement({ techId, erp, type: 'ADDON', qtyDelta: -qty, ot, source: 'ADDON', notes });
           addAudit('ALTA_ADDON', techId, erp, `OT ${ot} · ${qty} uds · ${totalEur}€`);
           saveState();
@@ -1212,12 +1179,7 @@
         else content = renderTechHome();
       }
 
-      app.innerHTML = `
-        ${renderHeader()}
-        <main class="flex-1 max-w-5xl w-full mx-auto p-4">
-          ${content}
-        </main>
-      `;
+      app.innerHTML = `${renderHeader()}<main class="flex-1 max-w-5xl w-full mx-auto p-4">${content}</main>`;
       bindEvents();
     }
 
@@ -1232,12 +1194,8 @@
           if (data?.session?.user) {
             const u = data.session.user;
             currentUser = {
-              id: u.id,
-              email: u.email,
-              fullName: u.user_metadata?.full_name || u.email,
-              role: 'TECH',
-              vanCode: 'FUR-MPA',
-              active: true
+              id: u.id, email: u.email, fullName: u.user_metadata?.full_name || u.email,
+              role: 'TECH', vanCode: 'FUR-MPA', active: true
             };
             await hydrateFromSupabase();
             subscribeRealtime();
