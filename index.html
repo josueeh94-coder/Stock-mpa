@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#facc15" />
-  <title>Stock MPA</title>
+  <title>Stock MPA - Gestión de Inventario</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -143,6 +143,9 @@
       return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
     }
     function nowMadridString() { return new Date().toLocaleString('es-ES', { timeZone: 'Europe/Madrid' }); }
+    function escapeHTML(str = '') {
+      return String(str).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+    }
 
     function buildInitialState() {
       return {
@@ -183,13 +186,14 @@
     let state = loadState();
     let currentUser = null;
     let currentView = 'home';
+    let movementMode = 'INSTALACION';
     let isOnline = navigator.onLine;
     let searchQuery = '';
-    let selectedCategory = 'TODAS';
     let selectedMonthFilter = getCurrentMonthKey();
     let selectedTechFilter = 'ALL';
     let editingBaseErp = null;
     let realtimeChannel = null;
+    let isSyncingCatalog = false;
 
     function showToast(message, type = 'info') {
       const container = document.getElementById('toast-container');
@@ -218,50 +222,136 @@
       cancelBtn.onclick = cleanup;
     }
 
+    function downloadCSV(filename, headers, rows) {
+      const csvLines = [
+        headers.map(h => `"${String(h).replace(/"/g, '""')}"`).join(';'),
+        ...rows.map(r => r.map(c => `"${String(c ?? '').replace(/"/g, '""')}"`).join(';'))
+      ];
+      const blob = new Blob(['\uFEFF' + csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast(`CSV exportado: ${filename}`, 'success');
+    }
+
+    function exportInventoriesCSV() {
+      const techs = getTechUsers();
+      const targetTechs = currentUser?.role === 'STL'
+        ? (selectedTechFilter === 'ALL' ? techs : techs.filter(t => t.id === selectedTechFilter))
+        : [currentUser];
+
+      const rows = [];
+      targetTechs.forEach(tech => {
+        state.catalog.forEach(item => {
+          const base = getBaseQty(tech.id, item.erp);
+          const actual = getCurrentQty(tech.id, item.erp);
+          rows.push([tech.fullName, tech.vanCode, item.category, item.erp, item.description, base, actual, item.isLock ? 'SI' : 'NO']);
+        });
+      });
+      downloadCSV(`stock_mpa_inventarios_${getTodayISO()}.csv`,
+        ['Tecnico', 'Furgoneta', 'Categoria', 'ERP', 'Descripcion', 'Stock_Base', 'Stock_Actual', 'Cerradura'], rows);
+    }
+
+    function exportMovementsCSV() {
+      const rows = state.movements.map(m => [
+        m.timestamp, m.date, m.techId, m.erp, m.type, m.qtyDelta, m.stockBefore, m.stockAfter, m.ot, m.source, m.notes, m.createdBy
+      ]);
+      downloadCSV(`stock_mpa_movimientos_${getTodayISO()}.csv`,
+        ['Fecha_Hora', 'Fecha', 'Tecnico_ID', 'ERP', 'Tipo', 'Delta', 'Antes', 'Despues', 'OT', 'Origen', 'Notas', 'Creado_Por'], rows);
+    }
+
+    function exportAddonsCSV() {
+      const rows = state.addons.map(a => [
+        a.date, a.week, a.techId, a.erp, a.qty, a.isLock ? 'CERRADURA' : 'ADDON', a.unitCommissionEur, a.totalEur, a.ot, a.notes, a.createdBy
+      ]);
+      downloadCSV(`stock_mpa_addons_comisiones_${selectedMonthFilter}.csv`,
+        ['Fecha', 'Semana', 'Tecnico_ID', 'ERP', 'Cantidad', 'Tipo', 'Comision_Unit_EUR', 'Total_EUR', 'OT', 'Notas', 'Creado_Por'], rows);
+    }
+
+    function exportAuditCSV() {
+      const rows = state.auditLogs.map(l => [l.timestamp, l.actorName, l.action, l.targetTech, l.erp, l.details]);
+      downloadCSV(`stock_mpa_auditoria_${getTodayISO()}.csv`,
+        ['Fecha_Hora', 'Actor', 'Accion', 'Objetivo', 'ERP', 'Detalles'], rows);
+    }
+
     async function syncCatalogToSupabase() {
       if (!sb) return showToast('Cliente Supabase no disponible.', 'error');
-      const payload = state.catalog.map(c => ({
-        erp: c.erp, category: c.category, description: c.description, base_qty: c.baseQty, is_lock: c.isLock
-      }));
-      const { error } = await sb.from('catalog_items').upsert(payload, { onConflict: 'erp' });
-      if (error) return showToast(`Error catálogo: ${error.message}`, 'error');
-      showToast('49 materiales sincronizados en catalog_items.', 'success');
+      if (isSyncingCatalog) return;
+      isSyncingCatalog = true;
+      render();
+      try {
+        const payload = state.catalog.map(c => ({
+          erp: c.erp, category: c.category, description: c.description, base_qty: c.baseQty, is_lock: c.isLock
+        }));
+        const { error } = await sb.from('catalog_items').upsert(payload, { onConflict: 'erp' });
+        if (error) {
+          showToast(`Error catálogo: ${error.message}`, 'error');
+        } else {
+          addAudit('SYNC_CATALOGO', 'Supabase', '49 ERP', 'Catálogo sincronizado en catalog_items.');
+          saveState();
+          showToast('49 materiales sincronizados en catalog_items.', 'success');
+        }
+      } finally {
+        isSyncingCatalog = false;
+        render();
+      }
     }
 
     async function flushSyncQueue() {
       if (!sb || !isOnline || state.syncQueue.length === 0) return;
       const pending = [...state.syncQueue];
+      const remaining = [];
+      let syncedCount = 0;
       for (const op of pending) {
         if (op.kind === 'movement') {
           const { error } = await sb.from('stock_movements').upsert(op.payload, { onConflict: 'operation_id' });
-          if (error) return;
+          if (error) remaining.push(op);
+          else syncedCount++;
         }
       }
-      state.syncQueue = [];
+      state.syncQueue = remaining;
       saveState();
-      showToast(`Sincronizadas ${pending.length} operaciones con Supabase.`, 'success');
+      if (syncedCount > 0) {
+        showToast(`Sincronizadas ${syncedCount} operaciones con Supabase.`, 'success');
+        render();
+      }
     }
 
     async function hydrateFromSupabase() {
       if (!sb || !currentUser) return;
       try {
-        const [{ data: profiles }, { data: catalog }, { data: movements }] = await Promise.all([
+        const [profilesRes, catalogRes, movementsRes] = await Promise.all([
           sb.from('profiles').select('id, full_name, email, role, van_code, active'),
           sb.from('catalog_items').select('erp, category, description, base_qty, is_lock'),
           sb.from('stock_movements').select('*').order('created_at', { ascending: false }).limit(200)
         ]);
-        if (profiles?.length) {
-          state.users = profiles.map(p => ({
-            id: p.id, fullName: p.full_name, email: p.email, role: p.role, vanCode: p.van_code || 'FUR-MPA', active: p.active !== false
+
+        if (profilesRes.data?.length) {
+          state.users = profilesRes.data.map(p => ({
+            id: p.id,
+            fullName: p.full_name || p.email || 'Usuario',
+            email: p.email || '',
+            role: p.role || 'TECH',
+            vanCode: p.van_code || (p.role === 'STL' ? 'STL-MPA' : 'FUR-MPA'),
+            active: p.active !== false
           }));
+          const mine = state.users.find(u => u.id === currentUser.id);
+          if (mine) currentUser = { ...currentUser, ...mine };
         }
-        if (catalog?.length) {
-          state.catalog = catalog.map(c => ({
+
+        if (catalogRes.data?.length) {
+          state.catalog = catalogRes.data.map(c => ({
             erp: c.erp, category: c.category, description: c.description, baseQty: c.base_qty ?? 0, isLock: !!c.is_lock
           }));
         }
-        if (movements?.length) {
-          const mapped = movements.map(m => ({
+
+        if (movementsRes.data?.length) {
+          const mapped = movementsRes.data.map(m => ({
             id: m.id, operationId: m.operation_id, techId: m.tech_id, erp: m.erp, type: m.type,
             qtyDelta: m.qty_delta, stockBefore: m.stock_before ?? 0, stockAfter: m.stock_after ?? 0,
             ot: m.ot || '', source: m.source || 'SUPABASE', notes: m.notes || '',
@@ -272,6 +362,12 @@
           const existingOps = new Set(state.movements.map(x => x.operationId));
           mapped.forEach(m => { if (!existingOps.has(m.operationId)) state.movements.push(m); });
         }
+
+        if (currentUser.role === 'STL' && selectedTechFilter === 'ALL') {
+          const techs = getTechUsers();
+          if (techs.length) selectedTechFilter = techs[0].id;
+        }
+
         saveState();
         render();
       } catch (e) {
@@ -290,6 +386,12 @@
       } catch (e) {}
     }
 
+    function getTechUsers() {
+      const list = state.users.filter(u => u.role === 'TECH');
+      if (list.length) return list;
+      return currentUser?.role === 'TECH' ? [currentUser] : [];
+    }
+    function getCatalogItem(erp) { return state.catalog.find(c => c.erp === erp); }
     function getBaseQty(techId, erp) {
       if (state.stockBase[techId] && typeof state.stockBase[techId][erp] === 'number') return state.stockBase[techId][erp];
       const item = getCatalogItem(erp);
@@ -300,9 +402,13 @@
       const deltaSum = state.movements.filter(m => m.techId === techId && m.erp === erp).reduce((acc, m) => acc + m.qtyDelta, 0);
       return base + deltaSum;
     }
-    function getCatalogItem(erp) { return state.catalog.find(c => c.erp === erp); }
     function addAudit(action, targetTech, erp, details) {
-      state.auditLogs.unshift({ id: generateId('aud'), timestamp: nowMadridString(), actorName: currentUser?.fullName || 'Sistema', action, targetTech, erp, details });
+      state.auditLogs.unshift({
+        id: generateId('aud'),
+        timestamp: nowMadridString(),
+        actorName: currentUser?.fullName || 'Sistema',
+        action, targetTech, erp, details
+      });
     }
 
     async function recordMovement({ techId, erp, type, qtyDelta, ot = '', source = 'MANUAL', notes = '', operationId = null }) {
@@ -322,295 +428,822 @@
       };
       if (sb && isOnline) {
         const { error } = await sb.from('stock_movements').upsert(sbPayload, { onConflict: 'operation_id' });
-        if (error) state.syncQueue.push({ kind: 'movement', payload: sbPayload });
+        if (error) {
+          state.syncQueue.push({ kind: 'movement', payload: sbPayload });
+          showToast(`Guardado local; cola offline: ${error.message}`, 'warning');
+        }
       } else {
         state.syncQueue.push({ kind: 'movement', payload: sbPayload });
+        showToast('Sin conexión: movimiento guardado en cola offline.', 'warning');
       }
+      saveState();
       return { duplicated: false, mov };
     }
 
-    function openEditBaseModal(erp) {
+    function openEditBaseModal(erp, targetTechId = null) {
       if (currentUser?.role !== 'STL') return;
+      const techId = targetTechId || (selectedTechFilter !== 'ALL' ? selectedTechFilter : (getTechUsers()[0]?.id || currentUser.id));
+      selectedTechFilter = techId;
       editingBaseErp = erp;
-      const oldQty = getBaseQty(selectedTechFilter, erp);
-      document.getElementById('edit-base-subtitle').textContent = `${selectedTechFilter} · ${erp} (actual: ${oldQty})`;
+      const oldQty = getBaseQty(techId, erp);
+      const item = getCatalogItem(erp);
+      document.getElementById('edit-base-subtitle').textContent = `${techId} · ${erp} ${item ? `- ${item.description}` : ''} (actual: ${oldQty})`;
       document.getElementById('edit-base-qty').value = oldQty;
       document.getElementById('edit-base-reason').value = '';
       document.getElementById('edit-base-modal').classList.remove('hidden');
     }
-    document.getElementById('edit-base-cancel').addEventListener('click', () => { document.getElementById('edit-base-modal').classList.add('hidden'); editingBaseErp = null; });
+
+    document.getElementById('edit-base-cancel').addEventListener('click', () => {
+      document.getElementById('edit-base-modal').classList.add('hidden');
+      editingBaseErp = null;
+    });
+
     document.getElementById('edit-base-form').addEventListener('submit', (e) => {
       e.preventDefault();
       if (!editingBaseErp || currentUser?.role !== 'STL') return;
-      const newQty = parseInt(document.getElementById('edit-base-qty').value, 10);
+      const techId = selectedTechFilter;
+      const newQty = Math.max(0, parseInt(document.getElementById('edit-base-qty').value, 10) || 0);
       const reason = document.getElementById('edit-base-reason').value.trim();
-      const oldQty = getBaseQty(selectedTechFilter, editingBaseErp);
-      state.stockBase[selectedTechFilter] = state.stockBase[selectedTechFilter] || {};
-      state.stockBase[selectedTechFilter][editingBaseErp] = newQty;
-      addAudit('CAMBIO_STOCK_BASE', selectedTechFilter, editingBaseErp, `${oldQty} → ${newQty}. Motivo: ${reason}`);
+      const oldQty = getBaseQty(techId, editingBaseErp);
+      state.stockBase[techId] = state.stockBase[techId] || {};
+      state.stockBase[techId][editingBaseErp] = newQty;
+      addAudit('CAMBIO_STOCK_BASE', techId, editingBaseErp, `${oldQty} -> ${newQty} (${reason})`);
       saveState();
       document.getElementById('edit-base-modal').classList.add('hidden');
-      showToast(`Stock base actualizado: ${oldQty} → ${newQty}`, 'success');
       editingBaseErp = null;
+      showToast('Stock base actualizado y auditado.', 'success');
       render();
     });
 
-    function downloadCSV(filename, headers, rows) {
-      const esc = (v) => { const s = String(v ?? ''); return (s.includes(';') || s.includes('"') || s.includes('\n')) ? `"${s.replace(/"/g, '""')}"` : s; };
-      const csv = [headers.map(esc).join(';'), ...rows.map(r => r.map(esc).join(';'))].join('\n');
-      const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a'); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
-      showToast(`Exportado: ${filename}`, 'success');
+    async function handleLogin(email, password) {
+      if (!sb) return showToast('Cliente Supabase no disponible.', 'error');
+      const { data, error } = await sb.auth.signInWithPassword({ email: email.trim(), password });
+      if (error) return showToast(`Error de acceso: ${error.message}`, 'error');
+      const user = data.user;
+      currentUser = {
+        id: user.id,
+        email: user.email,
+        fullName: user.user_metadata?.full_name || user.email,
+        role: 'TECH',
+        vanCode: 'FUR-MPA',
+        active: true
+      };
+      currentView = 'home';
+      await hydrateFromSupabase();
+      subscribeRealtime();
+      showToast(`Bienvenido, ${currentUser.fullName} (${currentUser.role})`, 'success');
+      render();
     }
 
-    window.addEventListener('online', () => { isOnline = true; flushSyncQueue(); render(); });
-    window.addEventListener('offline', () => { isOnline = false; showToast('Sin conexión: guardado local activo.', 'warning'); render(); });
+    async function handleLogout() {
+      if (sb) await sb.auth.signOut();
+      currentUser = null;
+      currentView = 'home';
+      render();
+    }
 
-    function render() {
-      const app = document.getElementById('app');
-      if (!currentUser) { app.innerHTML = renderLoginScreen(); bindLoginEvents(); return; }
-      app.innerHTML = `${renderHeader()}<main class="flex-1 w-full max-w-6xl mx-auto px-3 sm:px-6 py-4 sm:py-6">${currentUser.role === 'STL' ? renderSTLRouter() : renderTechRouter()}</main>`;
-      bindAppEvents();
+    async function updateProfileRow(userId, patch) {
+      state.users = state.users.map(u => u.id === userId ? { ...u, ...patch } : u);
+      if (currentUser?.id === userId) currentUser = { ...currentUser, ...patch };
+      saveState();
+      if (sb && isOnline) {
+        const { error } = await sb.from('profiles').update({
+          role: patch.role,
+          van_code: patch.vanCode,
+          active: patch.active
+        }).eq('id', userId);
+        if (error) showToast(`Perfil local OK, Supabase: ${error.message}`, 'warning');
+        else showToast('Perfil actualizado en Supabase.', 'success');
+      }
+      render();
+    }
+
+    function getMonthAddons(monthKey = selectedMonthFilter, techId = null) {
+      return state.addons.filter(a => a.date.startsWith(monthKey) && (!techId || a.techId === techId));
     }
 
     function renderHeader() {
-      const pendingSync = state.syncQueue.length;
       return `
-        <header class="bg-yellow-400 border-b border-yellow-500 sticky top-0 z-40 shadow-sm">
-          <div class="max-w-6xl mx-auto px-3 sm:px-6 py-3 flex items-center justify-between gap-2">
-            <button data-nav="home" class="text-left focus:outline-none min-w-0">
-              <h1 class="text-xl sm:text-2xl font-extrabold text-gray-900 tracking-tight leading-none">Stock MPA</h1>
-              <p class="text-xs font-semibold text-gray-800 truncate mt-0.5">${currentUser.fullName} · ${currentUser.vanCode} (${currentUser.role})</p>
-            </button>
-            <div class="flex items-center gap-2">
-              <button id="toggle-offline-btn" class="px-2.5 py-1.5 rounded-lg text-xs font-bold border ${isOnline ? 'bg-green-700 text-white border-green-800' : 'bg-red-700 text-white border-red-800'}">
-                ${isOnline ? 'Conectado' : 'Sin conexión'}${pendingSync > 0 ? ` (${pendingSync})` : ''}
-              </button>
-              <button id="logout-btn" class="px-3 py-1.5 rounded-lg bg-gray-900 text-white text-xs sm:text-sm font-bold hover:bg-gray-800">Salir</button>
+        <header class="bg-yellow-400 text-gray-900 px-4 py-3.5 shadow-sm">
+          <div class="max-w-5xl mx-auto flex items-center justify-between gap-3">
+            <div class="min-w-0">
+              <h1 class="text-xl font-extrabold tracking-tight leading-tight">Stock MPA</h1>
+              ${currentUser
+                ? `<p class="text-xs font-semibold text-gray-900/85 truncate">${escapeHTML(currentUser.fullName)} · ${escapeHTML(currentUser.vanCode || 'SIN-FUR')} (${escapeHTML(currentUser.role)})</p>`
+                : `<p class="text-xs font-semibold text-gray-900/85">Supabase Auth + RLS + Offline-first</p>`}
             </div>
-          </div>
-        </header>`;
-    }
-
-    function renderLoginScreen() {
-      return `
-        <header class="bg-yellow-400 border-b border-yellow-500 py-4 px-4">
-          <div class="max-w-md mx-auto">
-            <h1 class="text-2xl font-extrabold text-gray-900">Stock MPA</h1>
-            <p class="text-xs font-semibold text-gray-800">Supabase Auth + RLS + Offline-first</p>
+            ${currentUser ? `
+              <div class="flex items-center gap-2 shrink-0">
+                <span class="px-3 py-1.5 rounded-full text-xs font-bold ${isOnline ? 'bg-green-700 text-white' : 'bg-red-700 text-white'}">
+                  ${isOnline ? 'Conectado' : 'Offline'}
+                </span>
+                <button onclick="handleLogout()" class="px-3.5 py-1.5 rounded-full text-xs font-bold bg-gray-900 text-white hover:bg-gray-800">
+                  Salir
+                </button>
+              </div>
+            ` : ''}
           </div>
         </header>
-        <main class="flex-1 flex items-center justify-center p-4 bg-white">
-          <div class="w-full max-w-md bg-white border-2 border-gray-200 rounded-2xl p-6 shadow-sm">
-            <h2 class="text-xl font-bold text-gray-900 mb-1">Iniciar sesión</h2>
+      `;
+    }
+
+    function renderLogin() {
+      return `
+        ${renderHeader()}
+        <main class="flex-1 flex items-center justify-center p-4">
+          <div class="w-full max-w-md bg-white border border-gray-200 rounded-2xl p-6 shadow-sm">
+            <h2 class="text-xl font-extrabold text-gray-900 mb-1">Iniciar sesión</h2>
             <p class="text-sm text-gray-600 mb-5">Usa tu cuenta de Supabase Auth.</p>
             <form id="login-form" class="space-y-4">
               <div>
                 <label class="block text-sm font-bold text-gray-800 mb-1">Correo electrónico</label>
-                <input id="login-email" type="email" required value="josueeh94@gmail.com"
-                  class="w-full px-3.5 py-3 rounded-xl border border-gray-300 text-base focus:outline-none focus:ring-2 focus:ring-yellow-400" />
+                <input id="login-email" type="email" required autocomplete="email" placeholder="nombre@empresa.com"
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-yellow-400" />
               </div>
               <div>
                 <label class="block text-sm font-bold text-gray-800 mb-1">Contraseña</label>
-                <input id="login-password" type="password" required placeholder="••••••••"
-                  class="w-full px-3.5 py-3 rounded-xl border border-gray-300 text-base focus:outline-none focus:ring-2 focus:ring-yellow-400" />
+                <input id="login-password" type="password" required autocomplete="current-password" placeholder="••••••••"
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-yellow-400" />
               </div>
-              <button type="submit" class="w-full py-3.5 rounded-xl bg-yellow-400 hover:bg-yellow-500 text-gray-900 font-extrabold text-base border border-yellow-500">Entrar</button>
+              <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm hover:bg-yellow-500">
+                Entrar
+              </button>
             </form>
           </div>
-        </main>`;
+        </main>
+      `;
     }
 
-    function bindLoginEvents() {
-      document.getElementById('login-form').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        if (!sb) return showToast('No se pudo iniciar Supabase en este navegador.', 'error');
-        const email = document.getElementById('login-email').value.trim().toLowerCase();
-        const password = document.getElementById('login-password').value;
-        const { data, error } = await sb.auth.signInWithPassword({ email, password });
-        if (error) return showToast(error.message, 'error');
-        const { data: prof, error: pErr } = await sb.from('profiles').select('id, full_name, email, role, van_code, active').eq('id', data.user.id).single();
-        if (pErr || !prof) return showToast('Usuario autenticado, pero sin fila en public.profiles.', 'error');
-        if (prof.active === false) return showToast('Cuenta desactivada.', 'error');
-        currentUser = { id: prof.id, fullName: prof.full_name, email: prof.email, role: prof.role, vanCode: prof.van_code || 'STL-MPA' };
-        currentView = 'home';
-        await hydrateFromSupabase();
-        subscribeRealtime();
-        showToast(`Bienvenido, ${currentUser.fullName}`, 'success');
-        render();
-      });
-    }
-
-    function renderTechRouter() {
-      if (currentView !== 'home') {
-        const back = `<div class="mb-4"><button data-nav="home" class="px-4 py-2 rounded-lg bg-gray-100 hover:bg-gray-200 border border-gray-300 font-bold text-sm text-gray-800">← Volver al inicio</button></div>`;
-        if (currentView === 'stock') return back + renderTechStock();
-        if (currentView === 'receive') return back + renderTechReceive();
-        if (currentView === 'install') return back + renderTechInstall();
-        if (currentView === 'addon') return back + renderTechInstall();
-        if (currentView === 'uninstall') return back + renderTechInstall();
-        if (currentView === 'returns') return back + `<p class="text-sm text-gray-600">Devoluciones: ${state.returns.length}</p>`;
-        if (currentView === 'transfers') return back + `<p class="text-sm text-gray-600">Traspasos: ${state.transfers.length}</p>`;
-        if (currentView === 'commissions') return back + `<p class="text-sm text-gray-600">Comisiones: ${state.addons.length}</p>`;
-        if (currentView === 'forms') return back + `<p class="text-sm text-gray-600">Semana: ${getISOWeek()}</p>`;
-      }
+    function renderTechHome() {
       const techId = currentUser.id;
-      let totalCurrent = 0, lowStockCount = 0;
-      state.catalog.forEach(item => { const cur = getCurrentQty(techId, item.erp); totalCurrent += cur; if (item.baseQty > 0 && cur <= state.settings.minStockThreshold) lowStockCount++; });
-      return `
-        <section class="space-y-5">
-          <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
-            <div class="bg-gray-50 border border-gray-200 rounded-xl p-3"><p class="text-xs font-semibold text-gray-600">Referencias</p><p class="text-2xl font-extrabold">${state.catalog.length}</p></div>
-            <div class="bg-gray-50 border border-gray-200 rounded-xl p-3"><p class="text-xs font-semibold text-gray-600">Stock actual</p><p class="text-2xl font-extrabold">${totalCurrent}</p></div>
-            <div class="bg-gray-50 border border-gray-200 rounded-xl p-3"><p class="text-xs font-semibold text-gray-600">Bajo mínimos</p><p class="text-2xl font-extrabold ${lowStockCount > 0 ? 'text-red-700' : ''}">${lowStockCount}</p></div>
-          </div>
-          <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
-            ${quickBtn('stock', 'Mi stock', 'ERP, base y actual')}
-            ${quickBtn('receive', 'Recibir material', 'Albarán / entrada')}
-            ${quickBtn('install', 'Instalaciones', 'OT / consumo')}
-          </div>
-        </section>`;
-    }
+      const totalStock = state.catalog.reduce((sum, c) => sum + getCurrentQty(techId, c.erp), 0);
+      const lowMinCount = state.catalog.filter(c => getCurrentQty(techId, c.erp) < state.settings.minStockThreshold).length;
+      const pendingReturns = state.returns.filter(r => r.techId === techId).length;
+      const monthAddons = getMonthAddons(selectedMonthFilter, techId);
+      const monthTotalEur = monthAddons.reduce((sum, a) => sum + a.totalEur, 0);
+      const weekKey = getISOWeek();
+      const weekDone = !!state.weeklyForms[`${weekKey}_${techId}`];
+      const myMovs = state.movements.filter(m => m.techId === techId).slice(0, 6);
 
-    function quickBtn(view, title, subtitle) {
-      return `<button data-nav="${view}" class="p-4 rounded-xl bg-white border-2 border-gray-200 hover:border-yellow-400 hover:bg-yellow-50 text-left flex flex-col justify-between min-h-[88px]"><span class="text-base font-extrabold text-gray-900">${title}</span><span class="text-xs font-medium text-gray-600 mt-1">${subtitle}</span></button>`;
+      const quickCards = [
+        { view: 'stock', title: 'Mi stock', desc: 'ERP, base y actual' },
+        { view: 'receive', title: 'Recibir material', desc: 'Foto albarán / entrada' },
+        { view: 'install', title: 'Instalaciones', desc: 'OT multi-referencia' },
+        { view: 'addon', title: 'ADDON', desc: 'Venta y comisión' },
+        { view: 'uninstall', title: 'Desinstalaciones', desc: 'Retirar material' },
+        { view: 'returns', title: 'Devoluciones', desc: `${pendingReturns} pendiente(s)` },
+        { view: 'transfers', title: 'Traspasos', desc: 'Entre compañeros' },
+        { view: 'commissions', title: 'Mis comisiones', desc: `${monthTotalEur} € este mes` },
+        { view: 'weekly', title: 'Forms semanal', desc: `${weekKey}: ${weekDone ? 'COMPLETADO' : 'PENDIENTE'}` }
+      ];
+
+      return `
+        <div class="grid grid-cols-2 gap-3 mb-6">
+          <div class="bg-white border border-gray-200 rounded-2xl p-4">
+            <p class="text-xs font-semibold text-gray-500">Referencias</p>
+            <p class="text-3xl font-extrabold text-gray-900 mt-1">${state.catalog.length}</p>
+          </div>
+          <div class="bg-white border border-gray-200 rounded-2xl p-4">
+            <p class="text-xs font-semibold text-gray-500">Stock actual</p>
+            <p class="text-3xl font-extrabold text-gray-900 mt-1">${totalStock}</p>
+          </div>
+          <div class="bg-white border border-gray-200 rounded-2xl p-4">
+            <p class="text-xs font-semibold text-gray-500">Bajo mínimos</p>
+            <p class="text-3xl font-extrabold text-red-600 mt-1">${lowMinCount}</p>
+          </div>
+          <div class="bg-white border border-gray-200 rounded-2xl p-4">
+            <p class="text-xs font-semibold text-gray-500">Devoluciones pend.</p>
+            <p class="text-3xl font-extrabold text-gray-900 mt-1">${pendingReturns}</p>
+          </div>
+          <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4">
+            <p class="text-xs font-semibold text-gray-700">ADDON mes</p>
+            <p class="text-3xl font-extrabold text-gray-900 mt-1">${monthAddons.reduce((s, a) => s + a.qty, 0)}</p>
+          </div>
+          <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4">
+            <p class="text-xs font-semibold text-gray-700">Acumulado (€)</p>
+            <p class="text-3xl font-extrabold text-gray-900 mt-1">${monthTotalEur} €</p>
+          </div>
+        </div>
+
+        <h2 class="text-lg font-extrabold text-gray-900 mb-3">Accesos rápidos</h2>
+        <div class="grid grid-cols-2 gap-3 mb-6">
+          ${quickCards.map(card => `
+            <button onclick="currentView='${card.view}'; render();"
+              class="text-left bg-white border border-gray-200 rounded-2xl p-4 hover:border-yellow-400 transition">
+              <p class="text-base font-extrabold text-gray-900">${card.title}</p>
+              <p class="text-xs text-gray-500 mt-1">${card.desc}</p>
+            </button>
+          `).join('')}
+        </div>
+
+        <div class="bg-white border border-gray-200 rounded-2xl p-4">
+          <div class="flex items-center justify-between mb-2">
+            <h3 class="text-base font-extrabold text-gray-900">Últimos movimientos</h3>
+            <button onclick="currentView='stock'; render();" class="text-xs font-bold underline text-gray-800">Ver stock</button>
+          </div>
+          ${myMovs.length === 0
+            ? `<p class="text-sm text-gray-500">Todavía no hay movimientos registrados en tu furgoneta.</p>`
+            : `<div class="space-y-2">${myMovs.map(m => `
+                <div class="text-xs border-t border-gray-100 pt-2 flex justify-between gap-2">
+                  <span class="font-bold text-gray-900">${escapeHTML(m.type)} · ${escapeHTML(m.erp)}</span>
+                  <span class="font-extrabold ${m.qtyDelta >= 0 ? 'text-green-700' : 'text-red-700'}">${m.qtyDelta >= 0 ? '+' : ''}${m.qtyDelta}</span>
+                </div>
+              `).join('')}</div>`}
+        </div>
+      `;
     }
 
     function renderTechStock() {
-      const categories = ['TODAS', ...new Set(state.catalog.map(c => c.category))];
       const q = searchQuery.trim().toLowerCase();
-      const filtered = state.catalog.filter(item => (selectedCategory === 'TODAS' || item.category === selectedCategory) && (!q || item.erp.toLowerCase().includes(q) || item.description.toLowerCase().includes(q)));
+      const rows = state.catalog.filter(c => !q || c.erp.toLowerCase().includes(q) || c.description.toLowerCase().includes(q));
       return `
-        <section class="space-y-4">
-          <h2 class="text-xl font-extrabold">Mi stock (${currentUser.vanCode})</h2>
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <input id="stock-search" type="text" value="${searchQuery}" placeholder="Buscar por ERP o descripción..." class="sm:col-span-2 w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-            <select id="stock-category" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm bg-white">${categories.map(c => `<option value="${c}" ${c === selectedCategory ? 'selected' : ''}>${c}</option>`).join('')}</select>
-          </div>
-          <div class="overflow-x-auto border border-gray-200 rounded-xl">
-            <table class="w-full text-left border-collapse text-sm">
-              <thead class="bg-gray-100 text-xs uppercase"><tr><th class="px-3 py-2.5">Categoría</th><th class="px-3 py-2.5">ERP</th><th class="px-3 py-2.5">Descripción</th><th class="px-3 py-2.5 text-center">Base</th><th class="px-3 py-2.5 text-center">Actual</th></tr></thead>
-              <tbody class="divide-y divide-gray-200">
-                ${filtered.map(item => `<tr><td class="px-3 py-2.5 text-xs">${item.category}</td><td class="px-3 py-2.5 font-mono text-xs font-bold">${item.erp}</td><td class="px-3 py-2.5">${item.description}</td><td class="px-3 py-2.5 text-center">${getBaseQty(currentUser.id, item.erp)}</td><td class="px-3 py-2.5 text-center font-extrabold">${getCurrentQty(currentUser.id, item.erp)}</td></tr>`).join('')}
-              </tbody>
-            </table>
-          </div>
-        </section>`;
+        <button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>
+        <h2 class="text-xl font-extrabold mb-3">Mi stock</h2>
+        <input type="text" value="${escapeHTML(searchQuery)}" oninput="searchQuery=this.value; render();" placeholder="Buscar ERP o descripción..."
+          class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm mb-4" />
+        <div class="bg-white border border-gray-200 rounded-2xl overflow-hidden">
+          <table class="w-full text-sm">
+            <thead class="bg-gray-50 text-xs uppercase text-gray-600">
+              <tr>
+                <th class="text-left p-3">ERP</th>
+                <th class="text-left p-3">Descripción</th>
+                <th class="text-right p-3">Base</th>
+                <th class="text-right p-3">Actual</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows.map(item => {
+                const base = getBaseQty(currentUser.id, item.erp);
+                const actual = getCurrentQty(currentUser.id, item.erp);
+                return `
+                  <tr class="border-t border-gray-100">
+                    <td class="p-3 font-semibold whitespace-nowrap">${escapeHTML(item.erp)}</td>
+                    <td class="p-3">${escapeHTML(item.description)}</td>
+                    <td class="p-3 text-right font-bold">${base}</td>
+                    <td class="p-3 text-right font-extrabold ${actual < state.settings.minStockThreshold ? 'text-red-600' : 'text-gray-900'}">${actual}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
     }
 
-    function renderSTLRouter() {
-      const tabs = [
-        { id: 'home', label: 'Resumen' }, { id: 'inventories', label: 'Inventarios' }, { id: 'audit', label: 'Auditoría' }
-      ];
-      const bar = `<div class="flex gap-2 overflow-x-auto no-scrollbar pb-3 mb-4 border-b border-gray-200">${tabs.map(t => `<button data-nav="${t.id}" class="px-3.5 py-2 rounded-lg text-sm font-bold whitespace-nowrap border ${currentView === t.id ? 'bg-yellow-400 border-yellow-500 text-gray-900' : 'bg-white border-gray-300 text-gray-700'}">${t.label}</button>`).join('')}</div>`;
-      if (currentView === 'inventories') return bar + renderSTLInventories();
-      if (currentView === 'audit') return bar + renderSTLAudit();
-      return bar + renderSTLHome();
+    function renderMovementForm(mode) {
+      const titles = {
+        receive: ['Recibir material', 'ENTRADA', 1, 'Confirmar entrada'],
+        install: ['Registrar instalación', 'INSTALACION', -1, 'Confirmar instalación'],
+        uninstall: ['Registrar desinstalación', 'DESINSTALACION', 1, 'Confirmar desinstalación']
+      };
+      const [title, type, sign, btnText] = titles[mode];
+      return `
+        <button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>
+        <h2 class="text-xl font-extrabold mb-3">${title}</h2>
+        <form id="tech-mov-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4">
+          <div>
+            <label class="block text-sm font-bold mb-1">Número de OT / Albarán</label>
+            <input name="ot" placeholder="Ej. OT-9050" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+          </div>
+          <div>
+            <label class="block text-sm font-bold mb-1">Material ERP</label>
+            <select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
+              ${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 38))} (Stock: ${getCurrentQty(currentUser.id, c.erp)})</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="block text-sm font-bold mb-1">Cantidad</label>
+            <input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+          </div>
+          <div>
+            <label class="block text-sm font-bold mb-1">Observaciones</label>
+            <input name="notes" placeholder="Opcional" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+          </div>
+          <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">${btnText}</button>
+        </form>
+      `;
     }
 
-    function renderSTLHome() {
+    function renderAddonForm(targetTechId = null) {
+      const techs = getTechUsers();
+      const defaultTech = targetTechId || (currentUser.role === 'STL' ? (techs[0]?.id || currentUser.id) : currentUser.id);
       return `
-        <section class="space-y-5">
-          <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div class="bg-gray-50 border border-gray-200 rounded-xl p-4"><p class="text-xs font-semibold text-gray-600">Catálogo ERP</p><p class="text-3xl font-extrabold mt-1">${state.catalog.length}</p></div>
-            <div class="bg-gray-50 border border-gray-200 rounded-xl p-4"><p class="text-xs font-semibold text-gray-600">Movimientos</p><p class="text-3xl font-extrabold mt-1">${state.movements.length}</p></div>
-            <div class="bg-gray-50 border border-gray-200 rounded-xl p-4"><p class="text-xs font-semibold text-gray-600">Cola offline</p><p class="text-3xl font-extrabold mt-1">${state.syncQueue.length}</p></div>
-            <div class="bg-yellow-50 border border-yellow-300 rounded-xl p-4"><p class="text-xs font-semibold text-gray-700">Rol</p><p class="text-2xl font-extrabold mt-1">STL</p></div>
+        ${currentUser.role === 'TECH' ? `<button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>` : ''}
+        <h2 class="text-xl font-extrabold mb-1">Registrar ADDON / Cerradura</h2>
+        <p class="text-sm text-gray-600 mb-4">Tarifa actual: <strong>${state.settings.addonCommissionEur} €</strong> ADDON · <strong>${state.settings.lockCommissionEur} €</strong> Cerradura electrónica (separadas).</p>
+        <form id="addon-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4">
+          ${currentUser.role === 'STL' ? `
+            <div>
+              <label class="block text-sm font-bold mb-1">Técnico</label>
+              <select name="techId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
+                ${techs.map(t => `<option value="${t.id}" ${t.id === defaultTech ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}
+              </select>
+            </div>
+          ` : `<input type="hidden" name="techId" value="${currentUser.id}" />`}
+          <div>
+            <label class="block text-sm font-bold mb-1">Número de OT</label>
+            <input name="ot" placeholder="Ej. OT-9050" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
           </div>
-          <div class="bg-gray-50 border border-gray-200 rounded-xl p-4 flex flex-wrap gap-2">
-            <button id="sync-catalog-btn" class="px-4 py-2 rounded-lg bg-yellow-400 border border-yellow-500 text-xs font-extrabold">Sincronizar 49 materiales a Supabase</button>
-            <button id="exp-inventory" class="px-4 py-2 rounded-lg bg-white border border-gray-300 text-xs font-bold">Exportar Inventarios</button>
-            <button id="exp-movements" class="px-4 py-2 rounded-lg bg-white border border-gray-300 text-xs font-bold">Exportar Movimientos</button>
+          <div>
+            <label class="block text-sm font-bold mb-1">Fecha</label>
+            <input name="date" type="date" value="${getTodayISO()}" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
           </div>
-        </section>`;
+          <div>
+            <label class="block text-sm font-bold mb-1">Dispositivo vendido</label>
+            <select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
+              ${state.catalog.map(c => {
+                const tag = c.isLock ? 'CERRADURA' : 'ADDON';
+                const shortDesc = c.description.split('@')[0].trim().slice(0, 34);
+                return `<option value="${c.erp}">[${tag}] ${c.erp} — ${escapeHTML(shortDesc)} (${getCurrentQty(defaultTech, c.erp)} uds)</option>`;
+              }).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="block text-sm font-bold mb-1">Cantidad</label>
+            <input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+          </div>
+          <div>
+            <label class="block text-sm font-bold mb-1">Observaciones</label>
+            <input name="notes" placeholder="Opcional" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+          </div>
+          <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Confirmar ADDON y calcular comisión</button>
+        </form>
+      `;
+    }
+
+    function renderReturnsView() {
+      const techs = getTechUsers();
+      const defaultTech = currentUser.role === 'STL' ? (techs[0]?.id || currentUser.id) : currentUser.id;
+      return `
+        ${currentUser.role === 'TECH' ? `<button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>` : ''}
+        <h2 class="text-xl font-extrabold mb-3">Devoluciones</h2>
+        <form id="return-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4 mb-5">
+          ${currentUser.role === 'STL' ? `
+            <div>
+              <label class="block text-sm font-bold mb-1">Técnico</label>
+              <select name="techId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
+                ${techs.map(t => `<option value="${t.id}">${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}
+              </select>
+            </div>
+          ` : `<input type="hidden" name="techId" value="${currentUser.id}" />`}
+          <div>
+            <label class="block text-sm font-bold mb-1">Material ERP</label>
+            <select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
+              ${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 42))}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="block text-sm font-bold mb-1">Cantidad a devolver</label>
+            <input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+          </div>
+          <div>
+            <label class="block text-sm font-bold mb-1">Motivo</label>
+            <input name="reason" required placeholder="Ej. Material averiado o sobrante" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+          </div>
+          <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Registrar devolución</button>
+        </form>
+        <div class="space-y-2">
+          ${state.returns.map(r => `
+            <div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between">
+              <div><strong>${escapeHTML(r.erp)}</strong> · ${r.qty} uds · ${escapeHTML(r.reason)}</div>
+              <span class="text-xs text-gray-500">${escapeHTML(r.date)}</span>
+            </div>
+          `).join('') || '<p class="text-sm text-gray-500">Sin devoluciones registradas.</p>'}
+        </div>
+      `;
+    }
+
+    function renderTransfersView() {
+      const techs = getTechUsers();
+      return `
+        ${currentUser.role === 'TECH' ? `<button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>` : ''}
+        <h2 class="text-xl font-extrabold mb-3">Traspasos entre furgonetas</h2>
+        <form id="transfer-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4 mb-5">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label class="block text-sm font-bold mb-1">Origen</label>
+              <select name="fromTechId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
+                ${techs.map(t => `<option value="${t.id}" ${t.id === currentUser.id ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="block text-sm font-bold mb-1">Destino</label>
+              <select name="toTechId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
+                ${techs.map(t => `<option value="${t.id}">${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          <div>
+            <label class="block text-sm font-bold mb-1">Material ERP</label>
+            <select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
+              ${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 42))}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="block text-sm font-bold mb-1">Cantidad</label>
+            <input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+          </div>
+          <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Confirmar traspaso</button>
+        </form>
+        <div class="space-y-2">
+          ${state.transfers.map(t => `
+            <div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between">
+              <div><strong>${escapeHTML(t.erp)}</strong> · ${t.qty} uds · ${escapeHTML(t.fromTechId)} → ${escapeHTML(t.toTechId)}</div>
+              <span class="text-xs text-gray-500">${escapeHTML(t.date)}</span>
+            </div>
+          `).join('') || '<p class="text-sm text-gray-500">Sin traspasos registrados.</p>'}
+        </div>
+      `;
+    }
+
+    function renderWeeklyView() {
+      const weekKey = getISOWeek();
+      const techs = getTechUsers();
+      const targetTech = currentUser.role === 'STL' ? (selectedTechFilter !== 'ALL' ? selectedTechFilter : (techs[0]?.id || currentUser.id)) : currentUser.id;
+      const key = `${weekKey}_${targetTech}`;
+      const existing = state.weeklyForms[key];
+      return `
+        ${currentUser.role === 'TECH' ? `<button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>` : ''}
+        <h2 class="text-xl font-extrabold mb-3">Formulario semanal (${weekKey})</h2>
+        <form id="weekly-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4">
+          ${currentUser.role === 'STL' ? `
+            <div>
+              <label class="block text-sm font-bold mb-1">Técnico</label>
+              <select name="techId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
+                ${techs.map(t => `<option value="${t.id}" ${t.id === targetTech ? 'selected' : ''}>${escapeHTML(t.fullName)}</option>`).join('')}
+              </select>
+            </div>
+          ` : `<input type="hidden" name="techId" value="${currentUser.id}" />`}
+          <div>
+            <label class="block text-sm font-bold mb-1">Incidencias / Notas de furgoneta</label>
+            <textarea name="notes" rows="3" required placeholder="Estado de stock, herramientas o incidencias..." class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${escapeHTML(existing?.notes || '')}</textarea>
+          </div>
+          <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Guardar cierre ${weekKey}</button>
+        </form>
+      `;
+    }
+
+    function renderCommissionsView() {
+      const monthAddons = getMonthAddons(selectedMonthFilter, currentUser.role === 'TECH' ? currentUser.id : null);
+      const totalEur = monthAddons.reduce((s, a) => s + a.totalEur, 0);
+      return `
+        ${currentUser.role === 'TECH' ? `<button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>` : ''}
+        <div class="flex items-center justify-between gap-3 mb-4">
+          <h2 class="text-xl font-extrabold">Comisiones ADDON</h2>
+          <input type="month" value="${selectedMonthFilter}" onchange="selectedMonthFilter=this.value; render();" class="px-3 py-2 rounded-xl border border-gray-300 text-sm" />
+        </div>
+        <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4 mb-4">
+          <p class="text-xs font-bold text-gray-700">Acumulado (${selectedMonthFilter})</p>
+          <p class="text-3xl font-extrabold text-gray-900">${totalEur} €</p>
+        </div>
+        <div class="space-y-2">
+          ${monthAddons.map(a => `
+            <div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between">
+              <div><strong>${escapeHTML(a.ot)}</strong> · ${escapeHTML(a.erp)} · ${a.qty} uds</div>
+              <span class="font-extrabold text-green-700">${a.totalEur} €</span>
+            </div>
+          `).join('') || '<p class="text-sm text-gray-500">Sin ADDON en este mes.</p>'}
+        </div>
+      `;
+    }
+
+    function renderUsersView() {
+      return `
+        <h2 class="text-xl font-extrabold mb-1">Usuarios y perfiles</h2>
+        <p class="text-sm text-gray-600 mb-4">Edita rol, furgoneta y estado en <code>public.profiles</code>. Para crear contraseñas/cuentas nuevas, usa Supabase → Authentication → Users.</p>
+        <div class="space-y-3">
+          ${state.users.map(u => `
+            <div class="bg-white border border-gray-200 rounded-2xl p-4 space-y-3">
+              <div class="flex items-center justify-between">
+                <div>
+                  <p class="font-extrabold text-gray-900">${escapeHTML(u.fullName)}</p>
+                  <p class="text-xs text-gray-500">${escapeHTML(u.email || u.id)}</p>
+                </div>
+                <span class="text-xs font-bold px-2.5 py-1 rounded-full ${u.active ? 'bg-green-100 text-green-800' : 'bg-gray-200 text-gray-700'}">${u.active ? 'Activo' : 'Inactivo'}</span>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select onchange="updateProfileRow('${u.id}', { role: this.value, vanCode: '${escapeHTML(u.vanCode)}', active: ${u.active} })" class="px-3 py-2 rounded-xl border border-gray-300 text-sm">
+                  <option value="STL" ${u.role === 'STL' ? 'selected' : ''}>STL</option>
+                  <option value="TECH" ${u.role === 'TECH' ? 'selected' : ''}>TECH</option>
+                </select>
+                <input value="${escapeHTML(u.vanCode)}" onchange="updateProfileRow('${u.id}', { role: '${u.role}', vanCode: this.value, active: ${u.active} })" class="px-3 py-2 rounded-xl border border-gray-300 text-sm" placeholder="Furgoneta" />
+                <button onclick="updateProfileRow('${u.id}', { role: '${u.role}', vanCode: '${escapeHTML(u.vanCode)}', active: ${!u.active} })" class="px-3 py-2 rounded-xl border border-gray-300 text-sm font-bold">
+                  ${u.active ? 'Desactivar' : 'Activar'}
+                </button>
+              </div>
+            </div>
+          `).join('') || '<p class="text-sm text-gray-500">No hay perfiles cargados desde Supabase.</p>'}
+        </div>
+      `;
     }
 
     function renderSTLInventories() {
+      const techs = getTechUsers();
+      const targetTechId = selectedTechFilter !== 'ALL' ? selectedTechFilter : (techs[0]?.id || currentUser.id);
       const q = searchQuery.trim().toLowerCase();
-      const items = state.catalog.filter(c => !q || c.erp.toLowerCase().includes(q) || c.description.toLowerCase().includes(q));
+      const rows = state.catalog.filter(c => !q || c.erp.toLowerCase().includes(q) || c.description.toLowerCase().includes(q));
       return `
-        <section class="space-y-4">
-          <h2 class="text-xl font-extrabold">Inventarios y Stock Base (STL)</h2>
-          <input id="stock-search" type="text" value="${searchQuery}" placeholder="Buscar ERP o descripción..." class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
-          <div class="overflow-x-auto border border-gray-200 rounded-xl">
-            <table class="w-full text-sm text-left border-collapse">
-              <thead class="bg-gray-100 text-xs uppercase"><tr><th class="px-3 py-2">ERP</th><th class="px-3 py-2">Descripción</th><th class="px-3 py-2 text-center">Base</th><th class="px-3 py-2 text-center">Actual</th></tr></thead>
-              <tbody class="divide-y divide-gray-200">
-                ${items.map(item => `<tr><td class="px-3 py-2 font-mono text-xs font-bold">${item.erp}</td><td class="px-3 py-2">${item.description}</td><td class="px-3 py-2 text-center font-bold">${item.baseQty}</td><td class="px-3 py-2 text-center font-extrabold">${getCurrentQty(currentUser.id, item.erp)}</td></tr>`).join('')}
-              </tbody>
-            </table>
+        <div class="flex flex-col sm:flex-row gap-3 mb-4">
+          <select onchange="selectedTechFilter=this.value; render();" class="px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm bg-white">
+            ${techs.map(t => `<option value="${t.id}" ${t.id === targetTechId ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}
+          </select>
+          <input type="text" value="${escapeHTML(searchQuery)}" oninput="searchQuery=this.value; render();" placeholder="Buscar ERP o descripción..."
+            class="flex-1 px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm bg-white" />
+        </div>
+        <div class="bg-white border border-gray-200 rounded-2xl overflow-hidden">
+          <table class="w-full text-sm">
+            <thead class="bg-gray-50 text-xs uppercase text-gray-600">
+              <tr>
+                <th class="text-left p-3">ERP</th>
+                <th class="text-left p-3">Descripción</th>
+                <th class="text-right p-3">Base</th>
+                <th class="text-right p-3">Actual</th>
+                <th class="text-right p-3">Base STL</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows.map(item => {
+                const base = getBaseQty(targetTechId, item.erp);
+                const actual = getCurrentQty(targetTechId, item.erp);
+                return `
+                  <tr class="border-t border-gray-100">
+                    <td class="p-3 font-semibold whitespace-nowrap">${escapeHTML(item.erp)}</td>
+                    <td class="p-3">${escapeHTML(item.description)}</td>
+                    <td class="p-3 text-right font-bold">${base}</td>
+                    <td class="p-3 text-right font-extrabold">${actual}</td>
+                    <td class="p-3 text-right">
+                      <button onclick="openEditBaseModal('${item.erp}', '${targetTechId}')" class="px-2.5 py-1 rounded-lg bg-yellow-400 text-gray-900 text-xs font-bold">Editar</button>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    function renderAuditView() {
+      return `
+        <h2 class="text-xl font-extrabold mb-3">Auditoría</h2>
+        <div class="space-y-2.5">
+          ${state.auditLogs.map(log => `
+            <div class="bg-white border border-gray-200 rounded-2xl p-4">
+              <p class="text-xs font-extrabold text-gray-900">${escapeHTML(log.action)} · ${escapeHTML(log.targetTech)} · ${escapeHTML(log.erp)}</p>
+              <p class="text-sm text-gray-700 mt-1">${escapeHTML(log.details)}</p>
+              <p class="text-xs text-gray-500 mt-1">${escapeHTML(log.timestamp)}</p>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    function renderSTL() {
+      const techs = getTechUsers();
+      const monthKey = getCurrentMonthKey();
+      const weekKey = getISOWeek();
+      const teamAddons = getMonthAddons(monthKey);
+      const teamEur = teamAddons.reduce((s, a) => s + a.totalEur, 0);
+      const weekCompleted = techs.filter(t => state.weeklyForms[`${weekKey}_${t.id}`]).length;
+
+      const tabs = [
+        ['home', 'Resumen'],
+        ['inventories', 'Inventarios'],
+        ['users', 'Usuarios'],
+        ['addon', 'ADDON'],
+        ['returns', 'Devoluciones'],
+        ['transfers', 'Traspasos'],
+        ['weekly', 'Forms'],
+        ['audit', 'Auditoría']
+      ];
+
+      let body = '';
+      if (currentView === 'inventories') body = renderSTLInventories();
+      else if (currentView === 'users') body = renderUsersView();
+      else if (currentView === 'addon') body = renderAddonForm();
+      else if (currentView === 'returns') body = renderReturnsView();
+      else if (currentView === 'transfers') body = renderTransfersView();
+      else if (currentView === 'weekly') body = renderWeeklyView();
+      else if (currentView === 'audit') body = renderAuditView();
+      else {
+        body = `
+          <div class="grid grid-cols-2 gap-3 mb-5">
+            <div class="bg-white border border-gray-200 rounded-2xl p-4">
+              <p class="text-xs font-semibold text-gray-500">Técnicos</p>
+              <p class="text-3xl font-extrabold text-gray-900 mt-1">${techs.length}</p>
+            </div>
+            <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4">
+              <p class="text-xs font-semibold text-gray-700">ADDON equipo (${monthKey})</p>
+              <p class="text-2xl font-extrabold text-gray-900 mt-1">${teamAddons.reduce((s, a) => s + a.qty, 0)} <span class="text-base font-bold">(${teamEur} €)</span></p>
+            </div>
+            <div class="bg-white border border-gray-200 rounded-2xl p-4">
+              <p class="text-xs font-semibold text-gray-500">Devoluciones activas</p>
+              <p class="text-3xl font-extrabold text-gray-900 mt-1">${state.returns.length}</p>
+            </div>
+            <div class="bg-white border border-gray-200 rounded-2xl p-4">
+              <p class="text-xs font-semibold text-gray-500">Forms ${weekKey}</p>
+              <p class="text-3xl font-extrabold text-gray-900 mt-1">${weekCompleted} / ${techs.length}</p>
+            </div>
           </div>
-        </section>`;
-    }
 
-    function renderSTLAudit() {
-      return `<section class="space-y-3"><h2 class="text-xl font-extrabold">Auditoría</h2>${state.auditLogs.slice(0, 50).map(a => `<div class="p-3 border border-gray-200 rounded-xl text-xs"><p class="font-bold">${a.action} · ${a.erp}</p><p>${a.details}</p><p class="text-gray-500">${a.timestamp}</p></div>`).join('')}</section>`;
-    }
-
-    function renderTechReceive() { return `<form id="receive-form" class="space-y-3 max-w-xl bg-gray-50 p-4 rounded-xl border"><h2 class="font-extrabold text-lg">Recibir material</h2><select id="receive-erp" class="w-full p-2.5 rounded-lg border bg-white text-sm">${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${c.description}</option>`).join('')}</select><input id="receive-qty" type="number" min="1" value="1" class="w-full p-2.5 rounded-lg border text-sm" /><input id="receive-notes" type="text" placeholder="Albarán" class="w-full p-2.5 rounded-lg border text-sm" /><button class="w-full py-3 rounded-xl bg-yellow-400 font-extrabold">Confirmar entrada</button></form>`; }
-    function renderTechInstall() { return `<form id="install-form" class="space-y-3 max-w-xl bg-gray-50 p-4 rounded-xl border"><h2 class="font-extrabold text-lg">Instalación</h2><input id="install-ot" type="text" required placeholder="OT-1234" class="w-full p-2.5 rounded-lg border text-sm uppercase" /><select id="install-erp" class="w-full p-2.5 rounded-lg border bg-white text-sm">${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${c.description}</option>`).join('')}</select><input id="install-qty" type="number" min="1" value="1" class="w-full p-2.5 rounded-lg border text-sm" /><button class="w-full py-3 rounded-xl bg-yellow-400 font-extrabold">Descontar</button></form>`; }
-
-    function bindAppEvents() {
-      document.querySelectorAll('[data-nav]').forEach(btn => btn.addEventListener('click', () => { currentView = btn.dataset.nav; render(); }));
-      document.getElementById('logout-btn')?.addEventListener('click', async () => {
-        if (sb) await sb.auth.signOut();
-        currentUser = null; currentView = 'home'; render();
-      });
-      document.getElementById('toggle-offline-btn')?.addEventListener('click', () => {
-        isOnline = !isOnline;
-        if (isOnline) flushSyncQueue();
-        render();
-      });
-      const searchEl = document.getElementById('stock-search');
-      if (searchEl) {
-        searchEl.addEventListener('input', (e) => { searchQuery = e.target.value; render(); const el = document.getElementById('stock-search'); el?.focus(); el?.setSelectionRange(searchQuery.length, searchQuery.length); });
+          <div class="bg-white border border-gray-200 rounded-2xl p-4 space-y-3">
+            <button onclick="syncCatalogToSupabase()" ${isSyncingCatalog ? 'disabled' : ''}
+              class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-yellow-400 text-gray-900 text-sm font-extrabold hover:bg-yellow-500 disabled:opacity-60">
+              ${isSyncingCatalog ? 'Sincronizando...' : 'Sincronizar 49 materiales a Supabase'}
+            </button>
+            <h3 class="text-base font-extrabold text-gray-900 pt-1">Exportaciones CSV (Excel compatible)</h3>
+            <div class="flex flex-wrap gap-2.5">
+              <button onclick="exportInventoriesCSV()" class="px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold hover:bg-gray-50">Exportar Inventarios</button>
+              <button onclick="exportMovementsCSV()" class="px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold hover:bg-gray-50">Exportar Movimientos</button>
+              <button onclick="exportAddonsCSV()" class="px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold hover:bg-gray-50">Exportar ADDON / Comisiones</button>
+              <button onclick="exportAuditCSV()" class="px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold hover:bg-gray-50">Exportar Auditoría</button>
+            </div>
+          </div>
+        `;
       }
-      document.getElementById('stock-category')?.addEventListener('change', (e) => { selectedCategory = e.target.value; render(); });
-      document.getElementById('sync-catalog-btn')?.addEventListener('click', syncCatalogToSupabase);
-      document.getElementById('receive-form')?.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const erp = document.getElementById('receive-erp').value;
-        const qty = parseInt(document.getElementById('receive-qty').value, 10) || 1;
-        const notes = document.getElementById('receive-notes').value;
-        await recordMovement({ techId: currentUser.id, erp, type: 'ENTRADA_ALBARAN', qtyDelta: qty, notes });
-        saveState(); showToast(`+${qty} ${erp}`, 'success'); currentView = 'stock'; render();
-      });
-      document.getElementById('install-form')?.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const ot = document.getElementById('install-ot').value;
-        const erp = document.getElementById('install-erp').value;
-        const qty = parseInt(document.getElementById('install-qty').value, 10) || 1;
-        await recordMovement({ techId: currentUser.id, erp, type: 'CONSUMO_INSTALACION', qtyDelta: -qty, ot });
-        saveState(); showToast(`-${qty} ${erp} (OT ${ot})`, 'success'); currentView = 'stock'; render();
-      });
-      document.getElementById('exp-inventory')?.addEventListener('click', () => {
-        const rows = state.catalog.map(c => [currentUser.fullName, currentUser.vanCode, c.category, c.erp, c.description, c.baseQty, getCurrentQty(currentUser.id, c.erp)]);
-        downloadCSV('stock_mpa_inventarios.csv', ['Tecnico', 'Furgoneta', 'Categoria', 'ERP', 'Descripcion', 'Base', 'Actual'], rows);
-      });
-      document.getElementById('exp-movements')?.addEventListener('click', () => {
-        const rows = state.movements.map(m => [m.timestamp, m.type, m.ot, m.erp, m.qtyDelta, m.notes]);
-        downloadCSV('stock_mpa_movimientos.csv', ['Fecha', 'Tipo', 'OT', 'ERP', 'Delta', 'Notas'], rows);
-      });
+
+      return `
+        <div class="flex gap-2 overflow-x-auto no-scrollbar pb-2 mb-5">
+          ${tabs.map(([id, label]) => `
+            <button onclick="currentView='${id}'; render();"
+              class="px-3.5 py-2 rounded-full text-xs sm:text-sm font-bold whitespace-nowrap ${currentView === id ? 'bg-yellow-400 text-gray-900' : 'bg-white border border-gray-300 text-gray-700'}">
+              ${label}
+            </button>
+          `).join('')}
+        </div>
+        ${body}
+      `;
     }
 
-    (async () => {
+    function bindEvents() {
+      const loginForm = document.getElementById('login-form');
+      if (loginForm) {
+        loginForm.addEventListener('submit', (e) => {
+          e.preventDefault();
+          handleLogin(document.getElementById('login-email').value, document.getElementById('login-password').value);
+        });
+      }
+
+      const movForm = document.getElementById('tech-mov-form');
+      if (movForm) {
+        movForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(movForm);
+          const erp = fd.get('erp');
+          const qty = Math.max(1, parseInt(fd.get('qty'), 10) || 1);
+          const ot = fd.get('ot') || '';
+          const notes = fd.get('notes') || '';
+          const map = {
+            receive: ['ENTRADA', qty],
+            install: ['INSTALACION', -qty],
+            uninstall: ['DESINSTALACION', qty]
+          };
+          const [type, delta] = map[currentView] || ['MANUAL', qty];
+          await recordMovement({ techId: currentUser.id, erp, type, qtyDelta: delta, ot, source: 'PWA', notes });
+          showToast('Movimiento registrado.', 'success');
+          currentView = 'home';
+          render();
+        });
+      }
+
+      const addonForm = document.getElementById('addon-form');
+      if (addonForm) {
+        addonForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(addonForm);
+          const techId = fd.get('techId') || currentUser.id;
+          const erp = fd.get('erp');
+          const qty = Math.max(1, parseInt(fd.get('qty'), 10) || 1);
+          const ot = (fd.get('ot') || '').trim().toUpperCase();
+          const date = fd.get('date') || getTodayISO();
+          const notes = (fd.get('notes') || '').trim();
+          const item = getCatalogItem(erp);
+          const isLock = !!item?.isLock;
+          const unitEur = isLock ? state.settings.lockCommissionEur : state.settings.addonCommissionEur;
+          const totalEur = unitEur * qty;
+
+          state.addons.unshift({
+            id: generateId('add'), date, week: getISOWeek(date), techId, erp, qty,
+            isLock, unitCommissionEur: unitEur, totalEur, ot, notes, createdBy: currentUser.fullName
+          });
+          await recordMovement({ techId, erp, type: 'ADDON', qtyDelta: -qty, ot, source: 'ADDON', notes });
+          addAudit('ALTA_ADDON', techId, erp, `OT ${ot} · ${qty} uds · ${totalEur}€`);
+          saveState();
+          showToast(`ADDON registrado (${totalEur} €).`, 'success');
+          currentView = currentUser.role === 'STL' ? 'home' : 'commissions';
+          render();
+        });
+      }
+
+      const returnForm = document.getElementById('return-form');
+      if (returnForm) {
+        returnForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(returnForm);
+          const techId = fd.get('techId') || currentUser.id;
+          const erp = fd.get('erp');
+          const qty = Math.max(1, parseInt(fd.get('qty'), 10) || 1);
+          const reason = (fd.get('reason') || '').trim();
+          state.returns.unshift({ id: generateId('ret'), date: getTodayISO(), techId, erp, qty, reason, createdBy: currentUser.fullName });
+          await recordMovement({ techId, erp, type: 'DEVOLUCION', qtyDelta: -qty, source: 'DEVOLUCION', notes: reason });
+          addAudit('DEVOLUCION', techId, erp, `-${qty} uds (${reason})`);
+          saveState();
+          showToast('Devolución registrada.', 'success');
+          render();
+        });
+      }
+
+      const transferForm = document.getElementById('transfer-form');
+      if (transferForm) {
+        transferForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(transferForm);
+          const fromTechId = fd.get('fromTechId');
+          const toTechId = fd.get('toTechId');
+          const erp = fd.get('erp');
+          const qty = Math.max(1, parseInt(fd.get('qty'), 10) || 1);
+          if (fromTechId === toTechId) return showToast('Origen y destino deben ser distintos.', 'warning');
+          state.transfers.unshift({ id: generateId('trf'), date: getTodayISO(), fromTechId, toTechId, erp, qty, createdBy: currentUser.fullName });
+          await recordMovement({ techId: fromTechId, erp, type: 'TRASPASO_SALIDA', qtyDelta: -qty, source: 'TRASPASO', notes: `A ${toTechId}` });
+          await recordMovement({ techId: toTechId, erp, type: 'TRASPASO_ENTRADA', qtyDelta: qty, source: 'TRASPASO', notes: `Desde ${fromTechId}` });
+          addAudit('TRASPASO', `${fromTechId} -> ${toTechId}`, erp, `${qty} uds`);
+          saveState();
+          showToast('Traspaso registrado.', 'success');
+          render();
+        });
+      }
+
+      const weeklyForm = document.getElementById('weekly-form');
+      if (weeklyForm) {
+        weeklyForm.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const fd = new FormData(weeklyForm);
+          const techId = fd.get('techId') || currentUser.id;
+          const notes = (fd.get('notes') || '').trim();
+          const weekKey = getISOWeek();
+          state.weeklyForms[`${weekKey}_${techId}`] = { date: getTodayISO(), notes, createdBy: currentUser.fullName };
+          addAudit('FORMS_SEMANAL', techId, weekKey, notes);
+          saveState();
+          showToast(`Cierre ${weekKey} guardado.`, 'success');
+          render();
+        });
+      }
+    }
+
+    function render() {
+      const app = document.getElementById('app');
+      if (!currentUser) {
+        app.innerHTML = renderLogin();
+        bindEvents();
+        return;
+      }
+
+      let content = '';
+      if (currentUser.role === 'STL') {
+        content = renderSTL();
+      } else {
+        if (currentView === 'stock') content = renderTechStock();
+        else if (['receive', 'install', 'uninstall'].includes(currentView)) content = renderMovementForm(currentView);
+        else if (currentView === 'addon') content = renderAddonForm(currentUser.id);
+        else if (currentView === 'returns') content = renderReturnsView();
+        else if (currentView === 'transfers') content = renderTransfersView();
+        else if (currentView === 'commissions') content = renderCommissionsView();
+        else if (currentView === 'weekly') content = renderWeeklyView();
+        else content = renderTechHome();
+      }
+
+      app.innerHTML = `
+        ${renderHeader()}
+        <main class="flex-1 max-w-5xl w-full mx-auto p-4">
+          ${content}
+        </main>
+      `;
+      bindEvents();
+    }
+
+    window.addEventListener('online', () => { isOnline = true; flushSyncQueue(); render(); });
+    window.addEventListener('offline', () => { isOnline = false; render(); });
+
+    (async function init() {
       render();
       if (sb) {
         try {
           const { data } = await sb.auth.getSession();
           if (data?.session?.user) {
-            const { data: prof } = await sb.from('profiles').select('id, full_name, email, role, van_code, active').eq('id', data.session.user.id).single();
-            if (prof && prof.active !== false) {
-              currentUser = { id: prof.id, fullName: prof.full_name, email: prof.email, role: prof.role, vanCode: prof.van_code || 'STL-MPA' };
-              await hydrateFromSupabase();
-              subscribeRealtime();
-              render();
-            }
+            const u = data.session.user;
+            currentUser = {
+              id: u.id,
+              email: u.email,
+              fullName: u.user_metadata?.full_name || u.email,
+              role: 'TECH',
+              vanCode: 'FUR-MPA',
+              active: true
+            };
+            await hydrateFromSupabase();
+            subscribeRealtime();
+            render();
           }
-        } catch (e) {
-          console.warn('Error comprobando sesión:', e);
-        }
+        } catch (e) {}
       }
     })();
   </script>
