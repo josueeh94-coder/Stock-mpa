@@ -62,9 +62,16 @@
   <script>
     const SUPABASE_URL = 'https://hxznsdlrvsshtskvsygu.supabase.co';
     const SUPABASE_ANON_KEY = 'sb_publishable_vrKuJxxCMtwq5HmvxbS_YA_dpfqQLEk';
-    const sb = (SUPABASE_URL.includes('YOUR_PROJECT') || !window.supabase)
-      ? null
-      : window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+    let sb = null;
+    try {
+      if (window.supabase && typeof window.supabase.createClient === 'function') {
+        sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+      }
+    } catch (err) {
+      console.error('Error creando cliente Supabase:', err);
+      sb = null;
+    }
 
     const STORAGE_KEY = 'stock_mpa_pwa_v2_sb';
 
@@ -169,7 +176,9 @@
       } catch (e) { return buildInitialState(); }
     }
 
-    function saveState() { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+    function saveState() {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+    }
 
     let state = loadState();
     let currentUser = null;
@@ -180,7 +189,6 @@
     let selectedMonthFilter = getCurrentMonthKey();
     let selectedTechFilter = 'ALL';
     let editingBaseErp = null;
-    let installLines = [{ erp: INITIAL_CATALOG[0].erp, qty: 1 }];
     let realtimeChannel = null;
 
     function showToast(message, type = 'info') {
@@ -211,12 +219,12 @@
     }
 
     async function syncCatalogToSupabase() {
-      if (!sb) return showToast('Configura SUPABASE_URL y SUPABASE_ANON_KEY.', 'error');
+      if (!sb) return showToast('Cliente Supabase no disponible.', 'error');
       const payload = state.catalog.map(c => ({
         erp: c.erp, category: c.category, description: c.description, base_qty: c.baseQty, is_lock: c.isLock
       }));
       const { error } = await sb.from('catalog_items').upsert(payload, { onConflict: 'erp' });
-      if (error) return showToast(`Error catalogo: ${error.message}`, 'error');
+      if (error) return showToast(`Error catálogo: ${error.message}`, 'error');
       showToast('49 materiales sincronizados en catalog_items.', 'success');
     }
 
@@ -236,44 +244,50 @@
 
     async function hydrateFromSupabase() {
       if (!sb || !currentUser) return;
-      const [{ data: profiles }, { data: catalog }, { data: movements }] = await Promise.all([
-        sb.from('profiles').select('id, full_name, email, role, van_code, active'),
-        sb.from('catalog_items').select('erp, category, description, base_qty, is_lock'),
-        sb.from('stock_movements').select('*').order('created_at', { ascending: false }).limit(200)
-      ]);
-      if (profiles?.length) {
-        state.users = profiles.map(p => ({
-          id: p.id, fullName: p.full_name, email: p.email, role: p.role, vanCode: p.van_code || 'FUR-MPA', active: p.active !== false
-        }));
+      try {
+        const [{ data: profiles }, { data: catalog }, { data: movements }] = await Promise.all([
+          sb.from('profiles').select('id, full_name, email, role, van_code, active'),
+          sb.from('catalog_items').select('erp, category, description, base_qty, is_lock'),
+          sb.from('stock_movements').select('*').order('created_at', { ascending: false }).limit(200)
+        ]);
+        if (profiles?.length) {
+          state.users = profiles.map(p => ({
+            id: p.id, fullName: p.full_name, email: p.email, role: p.role, vanCode: p.van_code || 'FUR-MPA', active: p.active !== false
+          }));
+        }
+        if (catalog?.length) {
+          state.catalog = catalog.map(c => ({
+            erp: c.erp, category: c.category, description: c.description, baseQty: c.base_qty ?? 0, isLock: !!c.is_lock
+          }));
+        }
+        if (movements?.length) {
+          const mapped = movements.map(m => ({
+            id: m.id, operationId: m.operation_id, techId: m.tech_id, erp: m.erp, type: m.type,
+            qtyDelta: m.qty_delta, stockBefore: m.stock_before ?? 0, stockAfter: m.stock_after ?? 0,
+            ot: m.ot || '', source: m.source || 'SUPABASE', notes: m.notes || '',
+            date: (m.created_at || getTodayISO()).slice(0, 10),
+            timestamp: new Date(m.created_at || Date.now()).toLocaleString('es-ES', { timeZone: 'Europe/Madrid' }),
+            createdBy: m.created_by || 'Supabase'
+          }));
+          const existingOps = new Set(state.movements.map(x => x.operationId));
+          mapped.forEach(m => { if (!existingOps.has(m.operationId)) state.movements.push(m); });
+        }
+        saveState();
+        render();
+      } catch (e) {
+        console.warn('No se pudo hidratar desde Supabase:', e);
       }
-      if (catalog?.length) {
-        state.catalog = catalog.map(c => ({
-          erp: c.erp, category: c.category, description: c.description, baseQty: c.base_qty ?? 0, isLock: !!c.is_lock
-        }));
-      }
-      if (movements?.length) {
-        const mapped = movements.map(m => ({
-          id: m.id, operationId: m.operation_id, techId: m.tech_id, erp: m.erp, type: m.type,
-          qtyDelta: m.qty_delta, stockBefore: m.stock_before ?? 0, stockAfter: m.stock_after ?? 0,
-          ot: m.ot || '', source: m.source || 'SUPABASE', notes: m.notes || '',
-          date: (m.created_at || getTodayISO()).slice(0, 10),
-          timestamp: new Date(m.created_at || Date.now()).toLocaleString('es-ES', { timeZone: 'Europe/Madrid' }),
-          createdBy: m.created_by || 'Supabase'
-        }));
-        const existingOps = new Set(state.movements.map(x => x.operationId));
-        mapped.forEach(m => { if (!existingOps.has(m.operationId)) state.movements.push(m); });
-      }
-      saveState();
-      render();
     }
 
     function subscribeRealtime() {
       if (!sb || realtimeChannel) return;
-      realtimeChannel = sb.channel('stock-mpa-realtime')
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'stock_movements' }, () => {
-          hydrateFromSupabase();
-        })
-        .subscribe();
+      try {
+        realtimeChannel = sb.channel('stock-mpa-realtime')
+          .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'stock_movements' }, () => {
+            hydrateFromSupabase();
+          })
+          .subscribe();
+      } catch (e) {}
     }
 
     function getBaseQty(techId, erp) {
@@ -287,10 +301,6 @@
       return base + deltaSum;
     }
     function getCatalogItem(erp) { return state.catalog.find(c => c.erp === erp); }
-    function getTechName(techId) {
-      const u = state.users.find(x => x.id === techId);
-      return u ? `${u.fullName} (${u.vanCode})` : techId;
-    }
     function addAudit(action, targetTech, erp, details) {
       state.auditLogs.unshift({ id: generateId('aud'), timestamp: nowMadridString(), actorName: currentUser?.fullName || 'Sistema', action, targetTech, erp, details });
     }
@@ -323,7 +333,7 @@
       if (currentUser?.role !== 'STL') return;
       editingBaseErp = erp;
       const oldQty = getBaseQty(selectedTechFilter, erp);
-      document.getElementById('edit-base-subtitle').textContent = `${getTechName(selectedTechFilter)} · ${erp} (actual: ${oldQty})`;
+      document.getElementById('edit-base-subtitle').textContent = `${selectedTechFilter} · ${erp} (actual: ${oldQty})`;
       document.getElementById('edit-base-qty').value = oldQty;
       document.getElementById('edit-base-reason').value = '';
       document.getElementById('edit-base-modal').classList.remove('hidden');
@@ -337,6 +347,4 @@
       const oldQty = getBaseQty(selectedTechFilter, editingBaseErp);
       state.stockBase[selectedTechFilter] = state.stockBase[selectedTechFilter] || {};
       state.stockBase[selectedTechFilter][editingBaseErp] = newQty;
-      addAudit('CAMBIO_STOCK_BASE', getTechName(selectedTechFilter), editingBaseErp, `${oldQty} → ${newQty}. Motivo: ${reason}`);
-      saveState();
-      document.getElementById('edit-base-modal').
+      addAudit('CAMBIO_STOCK_BASE'
