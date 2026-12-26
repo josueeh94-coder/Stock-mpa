@@ -148,6 +148,37 @@
       return String(str).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
     }
 
+    function normalizeRole(role) {
+      const r = String(role || '').trim().toUpperCase();
+      if (r === 'STL') return 'STL';
+      if (r === 'TECNICO' || r === 'TECH') return 'TECH';
+      return 'TECH';
+    }
+
+    function getUserById(id) {
+      if (!id) return null;
+      return state.users.find(u => u.id === id) || null;
+    }
+
+    function getUserNameById(id, fallback = '') {
+      if (!id) return fallback || '-';
+      if (id === 'Todos' || id === 'Sistema' || id === 'Supabase') return id;
+      if (id === 'ALMACEN-MPA') return 'Almacén / Reserva (ALM-MPA)';
+      const u = getUserById(id);
+      if (u) return u.fullName || u.email || id;
+      if (currentUser && currentUser.id === id) return currentUser.fullName || currentUser.email || id;
+      return fallback || id;
+    }
+
+    function resolveTargetLabel(value) {
+      if (!value) return '-';
+      const str = String(value);
+      if (str.includes(' -> ')) {
+        return str.split(' -> ').map(part => getUserNameById(part.trim())).join(' → ');
+      }
+      return getUserNameById(str);
+    }
+
     function buildInitialState() {
       return {
         settings: { addonCommissionEur: 7, lockCommissionEur: 50, minStockThreshold: 2 },
@@ -263,24 +294,24 @@
 
     function exportMovementsCSV() {
       const rows = state.movements.map(m => [
-        m.timestamp, m.date, m.techId, m.erp, m.type, m.qtyDelta, m.stockBefore, m.stockAfter, m.ot, m.source, m.notes, m.createdBy
+        m.timestamp, m.date, getUserNameById(m.techId), m.techId, m.erp, m.type, m.qtyDelta, m.stockBefore, m.stockAfter, m.ot, m.source, m.notes, m.createdBy
       ]);
       downloadCSV(`stock_mpa_movimientos_${getTodayISO()}.csv`,
-        ['Fecha_Hora', 'Fecha', 'Tecnico_ID', 'ERP', 'Tipo', 'Delta', 'Antes', 'Despues', 'OT', 'Origen', 'Notas', 'Creado_Por'], rows);
+        ['Fecha_Hora', 'Fecha', 'Tecnico', 'Tecnico_ID', 'ERP', 'Tipo', 'Delta', 'Antes', 'Despues', 'OT', 'Origen', 'Notas', 'Creado_Por'], rows);
     }
 
     function exportAddonsCSV() {
       const rows = state.addons.map(a => [
-        a.date, a.week, a.techId, a.erp, a.qty, a.isLock ? 'CERRADURA' : 'ADDON', a.unitCommissionEur, a.totalEur, a.ot, a.notes, a.createdBy
+        a.date, a.week, getUserNameById(a.techId), a.techId, a.erp, a.qty, a.isLock ? 'CERRADURA' : 'ADDON', a.unitCommissionEur, a.totalEur, a.ot, a.notes, a.createdBy
       ]);
       downloadCSV(`stock_mpa_addons_comisiones_${selectedMonthFilter}.csv`,
-        ['Fecha', 'Semana', 'Tecnico_ID', 'ERP', 'Cantidad', 'Tipo', 'Comision_Unit_EUR', 'Total_EUR', 'OT', 'Notas', 'Creado_Por'], rows);
+        ['Fecha', 'Semana', 'Tecnico', 'Tecnico_ID', 'ERP', 'Cantidad', 'Tipo', 'Comision_Unit_EUR', 'Total_EUR', 'OT', 'Notas', 'Creado_Por'], rows);
     }
 
     function exportAuditCSV() {
-      const rows = state.auditLogs.map(l => [l.timestamp, l.actorName, l.action, l.targetTech, l.erp, l.details]);
+      const rows = state.auditLogs.map(l => [l.timestamp, l.actorName, l.action, resolveTargetLabel(l.targetTech), l.targetTech, l.erp, l.details]);
       downloadCSV(`stock_mpa_auditoria_${getTodayISO()}.csv`,
-        ['Fecha_Hora', 'Actor', 'Accion', 'Objetivo', 'ERP', 'Detalles'], rows);
+        ['Fecha_Hora', 'Actor', 'Accion', 'Objetivo', 'Objetivo_ID', 'ERP', 'Detalles'], rows);
     }
 
     async function syncCatalogToSupabase() {
@@ -340,13 +371,13 @@
             id: p.id,
             fullName: p.full_name || p.email || 'Usuario',
             email: p.email || '',
-            role: p.role || 'TECH',
-            vanCode: p.van_code || (p.role === 'STL' ? 'STL-MPA' : 'FUR-MPA'),
+            role: normalizeRole(p.role),
+            vanCode: p.van_code || (normalizeRole(p.role) === 'STL' ? 'STL-MPA' : 'FUR-MPA'),
             active: p.active !== false
           }));
           const localOnly = state.users.filter(u => u.localOnly && !remoteUsers.some(r => r.email && r.email === u.email));
           state.users = [...remoteUsers, ...localOnly];
-          const mine = state.users.find(u => u.id === currentUser.id);
+          const mine = state.users.find(u => u.id === currentUser.id || (u.email && u.email.toLowerCase() === (currentUser.email || '').toLowerCase()));
           if (mine) currentUser = { ...currentUser, ...mine };
         }
 
@@ -558,7 +589,7 @@
       editingBaseErp = erp;
       const oldQty = getBaseQty(techId, erp);
       const item = getCatalogItem(erp);
-      document.getElementById('edit-base-subtitle').textContent = `${techId} · ${erp} ${item ? `- ${item.description}` : ''} (actual: ${oldQty})`;
+      document.getElementById('edit-base-subtitle').textContent = `${getUserNameById(techId)} · ${erp} ${item ? `- ${item.description}` : ''} (actual: ${oldQty})`;
       document.getElementById('edit-base-qty').value = oldQty;
       document.getElementById('edit-base-reason').value = '';
       document.getElementById('edit-base-modal').classList.remove('hidden');
@@ -592,8 +623,12 @@
       if (error) return showToast(`Error de acceso: ${error.message}`, 'error');
       const user = data.user;
       currentUser = {
-        id: user.id, email: user.email, fullName: user.user_metadata?.full_name || user.email,
-        role: 'TECH', vanCode: 'FUR-MPA', active: true
+        id: user.id,
+        email: user.email,
+        fullName: user.user_metadata?.full_name || user.email,
+        role: normalizeRole(user.user_metadata?.role),
+        vanCode: 'FUR-MPA',
+        active: true
       };
       currentView = 'home';
       await hydrateFromSupabase();
@@ -612,25 +647,28 @@
     async function addProfileFromSTL({ fullName, email, role, vanCode }) {
       const cleanName = fullName.trim();
       const cleanEmail = email.trim().toLowerCase();
-      const cleanVan = (vanCode || (role === 'STL' ? 'STL-MPA' : 'FUR-MPA')).trim().toUpperCase();
+      const cleanRole = normalizeRole(role);
+      const cleanVan = (vanCode || (cleanRole === 'STL' ? 'STL-MPA' : 'FUR-MPA')).trim().toUpperCase();
       const newProfile = {
-        id: generateId('usr'), fullName: cleanName, email: cleanEmail, role, vanCode: cleanVan, active: true, localOnly: true
+        id: generateId('usr'), fullName: cleanName, email: cleanEmail, role: cleanRole, vanCode: cleanVan, active: true, localOnly: true
       };
       state.users.unshift(newProfile);
-      addAudit('ALTA_USUARIO_PERFIL', cleanName, cleanVan, `${role} (${cleanEmail})`);
+      addAudit('ALTA_USUARIO_PERFIL', cleanName, cleanVan, `${cleanRole} (${cleanEmail})`);
       saveState();
       showToast('Perfil añadido en la app (pendiente de Auth real para login).', 'warning');
       render();
     }
 
     async function updateProfileRow(userId, patch) {
-      state.users = state.users.map(u => u.id === userId ? { ...u, ...patch } : u);
-      if (currentUser?.id === userId) currentUser = { ...currentUser, ...patch };
+      const cleanRole = normalizeRole(patch.role);
+      state.users = state.users.map(u => u.id === userId ? { ...u, ...patch, role: cleanRole } : u);
+      if (currentUser?.id === userId) currentUser = { ...currentUser, ...patch, role: cleanRole };
       saveState();
       const target = state.users.find(u => u.id === userId);
       if (sb && isOnline && target && !target.localOnly) {
+        const dbRole = cleanRole === 'STL' ? 'STL' : 'TECNICO';
         const { error } = await sb.from('profiles').update({
-          role: patch.role, van_code: patch.vanCode, active: patch.active
+          role: dbRole, van_code: patch.vanCode, active: patch.active
         }).eq('id', userId);
         if (error) showToast(`Perfil local OK, Supabase: ${error.message}`, 'warning');
         else showToast('Perfil actualizado en Supabase.', 'success');
@@ -690,11 +728,12 @@
     }
 
     function renderMovementRow(m) {
+      const techLabel = getUserNameById(m.techId);
       return `
         <div class="text-xs border-t border-gray-100 pt-2.5 flex items-center justify-between gap-2">
           <div class="min-w-0">
-            <p class="font-bold text-gray-900 truncate">${escapeHTML(m.type)} · ${escapeHTML(m.erp)}${m.ot ? ` · ${escapeHTML(m.ot)}` : ''}</p>
-            <p class="text-[11px] text-gray-500 truncate">${escapeHTML(m.timestamp)}${m.notes ? ` · ${escapeHTML(m.notes)}` : ''}</p>
+            <p class="font-bold text-gray-900 truncate">${escapeHTML(m.type)} · ${escapeHTML(techLabel)} · ${escapeHTML(m.erp)}${m.ot ? ` · ${escapeHTML(m.ot)}` : ''}</p>
+            <p class="text-[11px] text-gray-500 truncate">${escapeHTML(m.timestamp)}${m.notes ? ` · ${escapeHTML(resolveTargetLabel(m.notes))}` : ''}</p>
           </div>
           <div class="flex items-center gap-2 shrink-0">
             <span class="font-extrabold ${m.qtyDelta >= 0 ? 'text-green-700' : 'text-red-700'}">${m.qtyDelta >= 0 ? '+' : ''}${m.qtyDelta}</span>
@@ -881,7 +920,7 @@
           <div><label class="block text-sm font-bold mb-1">Motivo</label><input name="reason" required placeholder="Ej. Material averiado o sobrante" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
           <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Registrar devolución</button>
         </form>
-        <div class="space-y-2">${state.returns.map(r => `<div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between"><div><strong>${escapeHTML(r.erp)}</strong> · ${r.qty} uds · ${escapeHTML(r.reason)}</div><span class="text-xs text-gray-500">${escapeHTML(r.date)}</span></div>`).join('') || '<p class="text-sm text-gray-500">Sin devoluciones registradas.</p>'}</div>
+        <div class="space-y-2">${state.returns.map(r => `<div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between gap-2"><div><strong>${escapeHTML(getUserNameById(r.techId))}</strong> · <strong>${escapeHTML(r.erp)}</strong> · ${r.qty} uds · ${escapeHTML(r.reason)}</div><span class="text-xs text-gray-500 shrink-0">${escapeHTML(r.date)}</span></div>`).join('') || '<p class="text-sm text-gray-500">Sin devoluciones registradas.</p>'}</div>
       `;
     }
 
@@ -890,7 +929,7 @@
       return `
         ${currentUser.role === 'TECH' ? `<button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>` : ''}
         <h2 class="text-xl font-extrabold mb-1">Traspasos entre furgonetas / almacén</h2>
-        <p class="text-xs text-gray-500 mb-3">Incluye <strong>Almacén / Reserva (ALM-MPA)</strong> para probar traspasos reales aunque aún no tengas técnicos dados de alta.</p>
+        <p class="text-xs text-gray-500 mb-3">Incluye <strong>Almacén / Reserva (ALM-MPA)</strong> para traspasos directos o entre técnicos.</p>
         <form id="transfer-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4 mb-5">
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div><label class="block text-sm font-bold mb-1">Origen</label><select name="fromTechId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${endpoints.map(t => `<option value="${t.id}" ${t.id === currentUser.id ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select></div>
@@ -900,7 +939,7 @@
           <div><label class="block text-sm font-bold mb-1">Cantidad</label><input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
           <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Confirmar traspaso</button>
         </form>
-        <div class="space-y-2">${state.transfers.map(t => `<div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between"><div><strong>${escapeHTML(t.erp)}</strong> · ${t.qty} uds · ${escapeHTML(t.fromTechId)} → ${escapeHTML(t.toTechId)}</div><span class="text-xs text-gray-500">${escapeHTML(t.date)}</span></div>`).join('') || '<p class="text-sm text-gray-500">Sin traspasos registrados.</p>'}</div>
+        <div class="space-y-2">${state.transfers.map(t => `<div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between gap-2"><div><strong>${escapeHTML(t.erp)}</strong> · ${t.qty} uds · ${escapeHTML(getUserNameById(t.fromTechId))} → ${escapeHTML(getUserNameById(t.toTechId))}</div><span class="text-xs text-gray-500 shrink-0">${escapeHTML(t.date)}</span></div>`).join('') || '<p class="text-sm text-gray-500">Sin traspasos registrados.</p>'}</div>
       `;
     }
 
@@ -932,7 +971,7 @@
           <input type="month" value="${selectedMonthFilter}" onchange="selectedMonthFilter=this.value; render();" class="px-3 py-2 rounded-xl border border-gray-300 text-sm" />
         </div>
         <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4 mb-4"><p class="text-xs font-bold text-gray-700">Acumulado (${selectedMonthFilter})</p><p class="text-3xl font-extrabold text-gray-900">${totalEur} €</p></div>
-        <div class="space-y-2">${monthAddons.map(a => `<div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between"><div><strong>${escapeHTML(a.ot)}</strong> · ${escapeHTML(a.erp)} · ${a.qty} uds</div><span class="font-extrabold text-green-700">${a.totalEur} €</span></div>`).join('') || '<p class="text-sm text-gray-500">Sin ADDON en este mes.</p>'}</div>
+        <div class="space-y-2">${monthAddons.map(a => `<div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between gap-2"><div><strong>${escapeHTML(getUserNameById(a.techId))}</strong> · <strong>${escapeHTML(a.ot)}</strong> · ${escapeHTML(a.erp)} · ${a.qty} uds</div><span class="font-extrabold text-green-700 shrink-0">${a.totalEur} €</span></div>`).join('') || '<p class="text-sm text-gray-500">Sin ADDON en este mes.</p>'}</div>
       `;
     }
 
@@ -1003,9 +1042,9 @@
         <div class="space-y-2.5">
           ${state.auditLogs.map(log => `
             <div class="bg-white border border-gray-200 rounded-2xl p-4">
-              <p class="text-xs font-extrabold text-gray-900">${escapeHTML(log.action)} · ${escapeHTML(log.targetTech)} · ${escapeHTML(log.erp)}</p>
+              <p class="text-xs font-extrabold text-gray-900">${escapeHTML(log.action)} · ${escapeHTML(resolveTargetLabel(log.targetTech))} · ${escapeHTML(log.erp)}</p>
               <p class="text-sm text-gray-700 mt-1">${escapeHTML(log.details)}</p>
-              <p class="text-xs text-gray-500 mt-1">${escapeHTML(log.timestamp)}</p>
+              <p class="text-xs text-gray-500 mt-1">${escapeHTML(log.timestamp)} · ${escapeHTML(log.actorName || 'Sistema')}</p>
             </div>
           `).join('')}
         </div>
@@ -1289,8 +1328,12 @@
           if (data?.session?.user) {
             const u = data.session.user;
             currentUser = {
-              id: u.id, email: u.email, fullName: u.user_metadata?.full_name || u.email,
-              role: 'TECH', vanCode: 'FUR-MPA', active: true
+              id: u.id,
+              email: u.email,
+              fullName: u.user_metadata?.full_name || u.email,
+              role: normalizeRole(u.user_metadata?.role),
+              vanCode: 'FUR-MPA',
+              active: true
             };
             await hydrateFromSupabase();
             subscribeRealtime();
