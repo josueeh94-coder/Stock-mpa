@@ -179,6 +179,112 @@
       return getUserNameById(str);
     }
 
+    function normalizeOtKey(ot) {
+      const clean = String(ot || '').trim().toUpperCase();
+      return clean || 'SIN-OT';
+    }
+
+    function getShortDesc(erp) {
+      const item = state.catalog.find(c => c.erp === erp);
+      return item ? item.description.split('@')[0].trim() : erp;
+    }
+
+    function getPendingReturnGroups(techId = null) {
+      const groups = new Map();
+      state.returns
+        .filter(r => (r.status || 'PENDIENTE') === 'PENDIENTE' && (Math.max(0, Number(r.qty) || 0) > 0) && (!techId || r.techId === techId))
+        .forEach(r => {
+          const otKey = normalizeOtKey(r.ot);
+          const key = `${r.techId}::${otKey}`;
+          if (!groups.has(key)) {
+            groups.set(key, {
+              key,
+              techId: r.techId,
+              ot: otKey,
+              date: r.date,
+              totalDevices: 0,
+              items: []
+            });
+          }
+          const g = groups.get(key);
+          const qty = Math.max(1, Number(r.qty) || 1);
+          g.totalDevices += qty;
+          if (r.date > g.date) g.date = r.date;
+          g.items.push({ ...r, qty });
+        });
+      return Array.from(groups.values()).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+    }
+
+    function toggleReturnGroupOpen(key) {
+      if (openReturnKeys.has(key)) openReturnKeys.delete(key);
+      else openReturnKeys.add(key);
+      render();
+    }
+
+    function loadReturnGroupIntoForm(key) {
+      const group = getPendingReturnGroups().find(g => g.key === key);
+      if (!group || !group.items.length) return;
+      const first = group.items[0];
+      returnFormDraft = {
+        techId: group.techId,
+        ot: group.ot === 'SIN-OT' ? '' : group.ot,
+        erp: first.erp,
+        qty: first.qty,
+        reason: first.reason || `Devolución ${group.ot}`
+      };
+      render();
+      const form = document.getElementById('return-form');
+      if (form) form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      showToast(`Cargada ${group.ot} (${first.erp} · ${first.qty} ud).`, 'info');
+    }
+
+    function consumePendingReturns({ techId, ot, erp, qty }) {
+      const otKey = normalizeOtKey(ot);
+      let remaining = Math.max(1, Number(qty) || 1);
+
+      // 1) Priorizar coincidencias exactas de técnico + OT + ERP
+      for (const r of state.returns) {
+        if ((r.status || 'PENDIENTE') !== 'PENDIENTE') continue;
+        if (r.techId === techId && normalizeOtKey(r.ot) === otKey && r.erp === erp && remaining > 0) {
+          const rQty = Math.max(0, Number(r.qty) || 0);
+          if (rQty <= remaining) {
+            remaining -= rQty;
+            r.qty = 0;
+            r.status = 'DEVUELTA';
+            r.returnedDate = getTodayISO();
+          } else {
+            r.qty = rQty - remaining;
+            remaining = 0;
+          }
+        }
+      }
+
+      // 2) Si el usuario escribió una OT distinta pero coincide técnico + ERP, descontar de la más antigua
+      if (remaining > 0) {
+        for (const r of state.returns) {
+          if ((r.status || 'PENDIENTE') !== 'PENDIENTE') continue;
+          if (r.techId === techId && r.erp === erp && remaining > 0) {
+            const rQty = Math.max(0, Number(r.qty) || 0);
+            if (rQty <= remaining) {
+              remaining -= rQty;
+              r.qty = 0;
+              r.status = 'DEVUELTA';
+              r.returnedDate = getTodayISO();
+            } else {
+              r.qty = rQty - remaining;
+              remaining = 0;
+            }
+          }
+        }
+      }
+
+      // 3) Si aún queda resto y se indicó OT concreta, cerrar pendientes de esa OT si ya no tiene unidades
+      if (ot && otKey !== 'SIN-OT') {
+        const stillOpen = state.returns.some(r => (r.status || 'PENDIENTE') === 'PENDIENTE' && r.techId === techId && normalizeOtKey(r.ot) === otKey && (Number(r.qty) || 0) > 0);
+        if (!stillOpen) openReturnKeys.delete(`${techId}::${otKey}`);
+      }
+    }
+
     function buildInitialState() {
       return {
         settings: { addonCommissionEur: 7, lockCommissionEur: 50, minStockThreshold: 2 },
@@ -211,6 +317,7 @@
         return {
           ...buildInitialState(),
           ...parsed,
+          returns: Array.isArray(parsed.returns) ? parsed.returns.map(r => ({ status: 'PENDIENTE', ...r })) : [],
           settings: {
             addonCommissionEur: 7,
             lockCommissionEur: 50,
@@ -235,12 +342,55 @@
     let editingBaseErp = null;
     let realtimeChannel = null;
     let isSyncingCatalog = false;
+    let openReturnKeys = new Set();
+    let returnFormDraft = { techId: '', ot: '', erp: '', qty: 1, reason: '' };
+
+    let batchDraft = {
+      mode: null,
+      ot: '',
+      notes: '',
+      fromTechId: '',
+      toTechId: 'ALMACEN-MPA',
+      items: []
+    };
 
     let albaranPhotoName = '';
     let ocrStatusText = '';
     let ocrRawText = '';
     let ocrDetectedItems = [];
     let ocrBusy = false;
+
+    function ensureBatchDraft(mode) {
+      if (batchDraft.mode !== mode) {
+        batchDraft = {
+          mode,
+          ot: '',
+          notes: '',
+          fromTechId: currentUser?.id || '',
+          toTechId: 'ALMACEN-MPA',
+          items: []
+        };
+      }
+      if (!batchDraft.fromTechId && currentUser) batchDraft.fromTechId = currentUser.id;
+    }
+
+    function addBatchItem(erp, qty) {
+      const cleanQty = Math.max(1, parseInt(qty, 10) || 1);
+      const existing = batchDraft.items.find(i => i.erp === erp);
+      if (existing) existing.qty += cleanQty;
+      else batchDraft.items.push({ erp, qty: cleanQty });
+      render();
+    }
+
+    function removeBatchItem(idx) {
+      batchDraft.items.splice(idx, 1);
+      render();
+    }
+
+    function updateBatchItemQty(idx, qty) {
+      if (!batchDraft.items[idx]) return;
+      batchDraft.items[idx].qty = Math.max(1, parseInt(qty, 10) || 1);
+    }
 
     function showToast(message, type = 'info') {
       const container = document.getElementById('toast-container');
@@ -398,6 +548,25 @@
           }));
           const existingOps = new Set(state.movements.map(x => x.operationId));
           mapped.forEach(m => { if (!existingOps.has(m.operationId)) state.movements.push(m); });
+
+          const existingRetOps = new Set(state.returns.map(r => r.operationId).filter(Boolean));
+          mapped.forEach(m => {
+            if (m.type === 'DESINSTALACION' && m.operationId && !existingRetOps.has(m.operationId) && m.qtyDelta > 0) {
+              state.returns.unshift({
+                id: generateId('ret'),
+                operationId: m.operationId,
+                date: m.date,
+                techId: m.techId,
+                ot: normalizeOtKey(m.ot),
+                erp: m.erp,
+                qty: m.qtyDelta,
+                reason: m.notes || 'Desinstalación pendiente de devolución',
+                source: 'DESINSTALACION',
+                status: 'PENDIENTE',
+                createdBy: m.createdBy
+              });
+            }
+          });
         }
 
         if (currentUser.role === 'STL' && selectedTechFilter === 'ALL') {
@@ -475,9 +644,8 @@
       if (mov.source === 'ADDON') {
         state.addons = state.addons.filter(a => a.id !== mov.operationId && !(a.ot === mov.ot && a.erp === mov.erp && a.qty === Math.abs(mov.qtyDelta) && a.date === mov.date));
       }
-      if (mov.source === 'DEVOLUCION') {
-        const idx = state.returns.findIndex(r => r.erp === mov.erp && r.qty === Math.abs(mov.qtyDelta) && r.date === mov.date);
-        if (idx !== -1) state.returns.splice(idx, 1);
+      if (mov.source === 'DEVOLUCION' || mov.type === 'DESINSTALACION') {
+        state.returns = state.returns.filter(r => r.operationId !== mov.operationId && !(r.erp === mov.erp && r.qty === Math.abs(mov.qtyDelta) && r.date === mov.date && normalizeOtKey(r.ot) === normalizeOtKey(mov.ot)));
       }
 
       state.movements = state.movements.filter(m => m.id !== mov.id && m.operationId !== mov.operationId);
@@ -748,7 +916,9 @@
       const techId = currentUser.id;
       const totalStock = state.catalog.reduce((sum, c) => sum + getCurrentQty(techId, c.erp), 0);
       const lowMinCount = state.catalog.filter(c => getCurrentQty(techId, c.erp) < state.settings.minStockThreshold).length;
-      const pendingReturns = state.returns.filter(r => r.techId === techId).length;
+      const pendingReturnGroups = getPendingReturnGroups(techId);
+      const pendingReturnsCount = pendingReturnGroups.length;
+      const pendingDevicesCount = pendingReturnGroups.reduce((s, g) => s + g.totalDevices, 0);
       const monthAddons = getMonthAddons(selectedMonthFilter, techId);
       const monthTotalEur = monthAddons.reduce((sum, a) => sum + a.totalEur, 0);
       const weekKey = getISOWeek();
@@ -758,11 +928,11 @@
       const quickCards = [
         { view: 'stock', title: 'Mi stock', desc: 'ERP, base y actual' },
         { view: 'receive', title: 'Recibir material', desc: 'Foto albarán / OCR' },
-        { view: 'install', title: 'Instalaciones', desc: 'OT multi-referencia' },
+        { view: 'install', title: 'Instalaciones', desc: 'Lote por OT (varios ERP)' },
         { view: 'addon', title: 'ADDON', desc: 'Venta y comisión' },
-        { view: 'uninstall', title: 'Desinstalaciones', desc: 'Retirar material' },
-        { view: 'returns', title: 'Devoluciones', desc: `${pendingReturns} pendiente(s)` },
-        { view: 'transfers', title: 'Traspasos', desc: 'Entre compañeros' },
+        { view: 'uninstall', title: 'Desinstalaciones', desc: 'Lote + devolución por OT' },
+        { view: 'returns', title: 'Devoluciones', desc: `${pendingReturnsCount} OT (${pendingDevicesCount} uds)` },
+        { view: 'transfers', title: 'Traspasos', desc: 'Lote entre compañeros' },
         { view: 'commissions', title: 'Mis comisiones', desc: `${monthTotalEur} € este mes` },
         { view: 'weekly', title: 'Forms semanal', desc: `${weekKey}: ${weekDone ? 'COMPLETADO' : 'PENDIENTE'}` }
       ];
@@ -772,7 +942,7 @@
           <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Referencias</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${state.catalog.length}</p></div>
           <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Stock actual</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${totalStock}</p></div>
           <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Bajo mínimos</p><p class="text-3xl font-extrabold text-red-600 mt-1">${lowMinCount}</p></div>
-          <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Devoluciones pend.</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${pendingReturns}</p></div>
+          <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Devoluciones pend. (OT)</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${pendingReturnsCount}</p><p class="text-[11px] text-gray-500">${pendingDevicesCount} dispositivo(s)</p></div>
           <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-700">ADDON mes</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${monthAddons.reduce((s, a) => s + a.qty, 0)}</p></div>
           <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-700">Acumulado (€)</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${monthTotalEur} €</p></div>
         </div>
@@ -828,16 +998,52 @@
       `;
     }
 
+    function renderBatchCartHTML(submitLabel) {
+      return `
+        <div class="bg-gray-50 border border-gray-200 rounded-xl p-3.5 space-y-3">
+          <div class="flex items-center justify-between">
+            <p class="text-xs font-extrabold uppercase text-gray-800">Lote a guardar (${batchDraft.items.length} referencia(s))</p>
+            ${batchDraft.items.length ? `<button type="button" onclick="batchDraft.items=[]; render();" class="text-xs font-bold text-red-700 underline">Vaciar</button>` : ''}
+          </div>
+          ${batchDraft.items.length === 0
+            ? `<p class="text-xs text-gray-500">Añade una o varias referencias arriba y al final pulsa <strong>${escapeHTML(submitLabel)}</strong>.</p>`
+            : `<div class="space-y-2">
+                ${batchDraft.items.map((it, idx) => {
+                  const cat = getCatalogItem(it.erp);
+                  return `
+                    <div class="flex items-center justify-between gap-2 bg-white border border-gray-200 rounded-lg px-3 py-2 text-xs">
+                      <div class="min-w-0 flex-1">
+                        <p class="font-bold text-gray-900 truncate">${escapeHTML(it.erp)} · ${escapeHTML(cat ? cat.description.split('@')[0].trim() : '')}</p>
+                      </div>
+                      <input type="number" min="1" value="${it.qty}" onchange="updateBatchItemQty(${idx}, this.value); render();" class="w-16 px-2 py-1 rounded border border-gray-300 text-right font-bold" />
+                      <button type="button" onclick="removeBatchItem(${idx})" class="px-2 py-1 rounded border border-red-200 text-red-700 font-bold">✕</button>
+                    </div>
+                  `;
+                }).join('')}
+              </div>`}
+          <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm hover:bg-yellow-500">
+            ${escapeHTML(submitLabel)} (${batchDraft.items.reduce((s, i) => s + (parseInt(i.qty, 10) || 1), 0)} ud(s))
+          </button>
+        </div>
+      `;
+    }
+
     function renderMovementForm(mode) {
+      ensureBatchDraft(mode);
       const titles = {
         receive: ['Recibir material', 'Confirmar entrada'],
-        install: ['Registrar instalación', 'Confirmar instalación'],
-        uninstall: ['Registrar desinstalación', 'Confirmar desinstalación']
+        install: ['Registrar instalación (por OT)', 'Guardar instalación'],
+        uninstall: ['Registrar desinstalación (por OT)', 'Guardar desinstalación y devolución']
       };
       const [title, btnText] = titles[mode];
       return `
         <button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>
-        <h2 class="text-xl font-extrabold mb-3">${title}</h2>
+        <h2 class="text-xl font-extrabold mb-1">${title}</h2>
+        ${mode === 'uninstall'
+          ? `<p class="text-xs text-gray-600 mb-3">Suma al stock de tu furgoneta y crea una <strong>devolución pendiente agrupada por OT</strong> (varias referencias en la misma OT = 1 devolución).</p>`
+          : mode === 'install'
+            ? `<p class="text-xs text-gray-600 mb-3">Añade todas las referencias de la OT al lote y guárdalas juntas.</p>`
+            : ''}
         <form id="tech-mov-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4">
           ${mode === 'receive' ? `
             <div class="bg-yellow-50 border border-yellow-200 rounded-xl p-3.5 space-y-3">
@@ -872,11 +1078,35 @@
               ` : ''}
             </div>
           ` : ''}
-          <div><label class="block text-sm font-bold mb-1">Número de OT / Albarán</label><input name="ot" placeholder="Ej. OT-9050" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
-          <div><label class="block text-sm font-bold mb-1">Material ERP</label><select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 38))} (Stock: ${getCurrentQty(currentUser.id, c.erp)})</option>`).join('')}</select></div>
-          <div><label class="block text-sm font-bold mb-1">Cantidad</label><input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
-          <div><label class="block text-sm font-bold mb-1">Observaciones</label><input name="notes" placeholder="Opcional" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
-          <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">${btnText}</button>
+          <div>
+            <label class="block text-sm font-bold mb-1">Número de OT / Albarán ${mode === 'uninstall' ? '(agrupa devolución)' : ''}</label>
+            <input name="ot" value="${escapeHTML(batchDraft.ot)}" oninput="batchDraft.ot=this.value;" placeholder="Ej. OT-9050" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div class="sm:col-span-2">
+              <label class="block text-sm font-bold mb-1">Material ERP</label>
+              <select id="batch-erp-select" name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">
+                ${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 34))} (Stock: ${getCurrentQty(currentUser.id, c.erp)})</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="block text-sm font-bold mb-1">Cantidad</label>
+              <input id="batch-qty-input" name="qty" type="number" min="1" value="1" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+            </div>
+          </div>
+          ${mode === 'receive' ? `
+            <div><label class="block text-sm font-bold mb-1">Observaciones</label><input name="notes" placeholder="Opcional" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
+            <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">${btnText}</button>
+          ` : `
+            <div>
+              <label class="block text-sm font-bold mb-1">Observaciones</label>
+              <input name="notes" value="${escapeHTML(batchDraft.notes)}" oninput="batchDraft.notes=this.value;" placeholder="Opcional" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" />
+            </div>
+            <button type="button" id="add-batch-item-btn" class="w-full py-2.5 rounded-xl bg-gray-900 text-white font-extrabold text-sm hover:bg-gray-800">
+              + Añadir referencia al lote
+            </button>
+            ${renderBatchCartHTML(btnText)}
+          `}
         </form>
       `;
     }
@@ -908,36 +1138,83 @@
 
     function renderReturnsView() {
       const techs = getTechUsers();
+      const pendingGroups = getPendingReturnGroups(currentUser.role === 'TECH' ? currentUser.id : null);
+      const totalPendingDevices = pendingGroups.reduce((s, g) => s + g.totalDevices, 0);
+      const draftTech = returnFormDraft.techId || (currentUser.role === 'STL' ? (techs[0]?.id || currentUser.id) : currentUser.id);
+      const draftErp = returnFormDraft.erp || state.catalog[0]?.erp || '';
+
       return `
         ${currentUser.role === 'TECH' ? `<button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>` : ''}
-        <h2 class="text-xl font-extrabold mb-3">Devoluciones</h2>
+        <h2 class="text-xl font-extrabold mb-1">Devoluciones pendientes</h2>
+        <p class="text-xs text-gray-600 mb-3"><strong>${pendingGroups.length} OT</strong> pendientes · ${totalPendingDevices} dispositivo(s). Toca una OT para ver su material o pulsa <strong>+</strong> para cargarla en la devolución.</p>
+
         <form id="return-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4 mb-5">
           ${currentUser.role === 'STL'
-            ? `<div><label class="block text-sm font-bold mb-1">Técnico</label><select name="techId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${techs.map(t => `<option value="${t.id}">${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select></div>`
+            ? `<div><label class="block text-sm font-bold mb-1">Técnico</label><select name="techId" onchange="returnFormDraft.techId=this.value;" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${techs.map(t => `<option value="${t.id}" ${t.id === draftTech ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select></div>`
             : `<input type="hidden" name="techId" value="${currentUser.id}" />`}
-          <div><label class="block text-sm font-bold mb-1">Material ERP</label><select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 42))}</option>`).join('')}</select></div>
-          <div><label class="block text-sm font-bold mb-1">Cantidad a devolver</label><input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
-          <div><label class="block text-sm font-bold mb-1">Motivo</label><input name="reason" required placeholder="Ej. Material averiado o sobrante" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
-          <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Registrar devolución</button>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div><label class="block text-sm font-bold mb-1">OT (agrupa devolución)</label><input name="ot" value="${escapeHTML(returnFormDraft.ot)}" oninput="returnFormDraft.ot=this.value;" placeholder="Ej. OT-9050" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
+            <div><label class="block text-sm font-bold mb-1">Cantidad a devolver</label><input name="qty" type="number" min="1" value="${returnFormDraft.qty || 1}" oninput="returnFormDraft.qty=Math.max(1, parseInt(this.value,10)||1);" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
+          </div>
+          <div><label class="block text-sm font-bold mb-1">Material ERP</label><select name="erp" onchange="returnFormDraft.erp=this.value;" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${state.catalog.map(c => `<option value="${c.erp}" ${c.erp === draftErp ? 'selected' : ''}>${c.erp} — ${escapeHTML(c.description.slice(0, 38))} (Stock: ${getCurrentQty(draftTech, c.erp)})</option>`).join('')}</select></div>
+          <div><label class="block text-sm font-bold mb-1">Motivo</label><input name="reason" value="${escapeHTML(returnFormDraft.reason)}" oninput="returnFormDraft.reason=this.value;" required placeholder="Ej. Desinstalación / material averiado" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
+          <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Registrar devolución (descuenta stock y OT)</button>
         </form>
-        <div class="space-y-2">${state.returns.map(r => `<div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between gap-2"><div><strong>${escapeHTML(getUserNameById(r.techId))}</strong> · <strong>${escapeHTML(r.erp)}</strong> · ${r.qty} uds · ${escapeHTML(r.reason)}</div><span class="text-xs text-gray-500 shrink-0">${escapeHTML(r.date)}</span></div>`).join('') || '<p class="text-sm text-gray-500">Sin devoluciones registradas.</p>'}</div>
+
+        <h3 class="text-sm font-extrabold uppercase text-gray-700 mb-2">Desinstalaciones pendientes por OT</h3>
+        <div class="space-y-2">
+          ${pendingGroups.map(g => {
+            const isOpen = openReturnKeys.has(g.key);
+            return `
+              <div class="bg-white border border-gray-200 rounded-xl overflow-hidden">
+                <div class="flex items-center justify-between gap-2 px-3.5 py-3">
+                  <button type="button" onclick="toggleReturnGroupOpen('${escapeHTML(g.key)}')" class="flex-1 text-left flex items-center justify-between gap-2 min-w-0">
+                    <div class="min-w-0">
+                      <p class="text-sm font-extrabold text-gray-900 truncate">${isOpen ? '▾' : '▸'} OT ${escapeHTML(g.ot)} <span class="text-xs font-semibold text-gray-500">· ${g.totalDevices} ud(s)</span></p>
+                      <p class="text-[11px] text-gray-500 truncate">${escapeHTML(getUserNameById(g.techId))} · ${escapeHTML(g.date)}</p>
+                    </div>
+                  </button>
+                  <button type="button" onclick="loadReturnGroupIntoForm('${escapeHTML(g.key)}')" title="Añadir a la devolución"
+                    class="w-9 h-9 shrink-0 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-lg flex items-center justify-center hover:bg-yellow-500">+</button>
+                </div>
+                ${isOpen ? `
+                  <div class="bg-gray-50 border-t border-gray-200 px-3.5 py-2.5 space-y-1.5 text-xs">
+                    ${g.items.map(it => `
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-gray-800 truncate"><strong>${escapeHTML(it.erp)}</strong> · ${escapeHTML(getShortDesc(it.erp))}</span>
+                        <span class="font-extrabold text-gray-900 shrink-0">${it.qty} ud(s)</span>
+                      </div>
+                    `).join('')}
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          }).join('') || '<p class="text-sm text-gray-500">Sin devoluciones pendientes.</p>'}
+        </div>
       `;
     }
 
     function renderTransfersView() {
+      ensureBatchDraft('transfer');
       const endpoints = getTransferEndpoints();
+      if (!batchDraft.fromTechId && currentUser) batchDraft.fromTechId = currentUser.id;
       return `
         ${currentUser.role === 'TECH' ? `<button onclick="currentView='home'; render();" class="mb-4 px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold bg-white">← Volver al inicio</button>` : ''}
-        <h2 class="text-xl font-extrabold mb-1">Traspasos entre furgonetas / almacén</h2>
-        <p class="text-xs text-gray-500 mb-3">Incluye <strong>Almacén / Reserva (ALM-MPA)</strong> para traspasos directos o entre técnicos.</p>
+        <h2 class="text-xl font-extrabold mb-1">Traspasos en lote entre furgonetas / almacén</h2>
+        <p class="text-xs text-gray-500 mb-3">Añade varias referencias al lote y guárdalas todas juntas.</p>
         <form id="transfer-form" class="bg-white border border-gray-200 rounded-2xl p-5 space-y-4 mb-5">
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div><label class="block text-sm font-bold mb-1">Origen</label><select name="fromTechId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${endpoints.map(t => `<option value="${t.id}" ${t.id === currentUser.id ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select></div>
-            <div><label class="block text-sm font-bold mb-1">Destino</label><select name="toTechId" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${endpoints.map(t => `<option value="${t.id}" ${t.id === 'ALMACEN-MPA' ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select></div>
+            <div><label class="block text-sm font-bold mb-1">Origen</label><select name="fromTechId" onchange="batchDraft.fromTechId=this.value;" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${endpoints.map(t => `<option value="${t.id}" ${t.id === batchDraft.fromTechId ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select></div>
+            <div><label class="block text-sm font-bold mb-1">Destino</label><select name="toTechId" onchange="batchDraft.toTechId=this.value;" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${endpoints.map(t => `<option value="${t.id}" ${t.id === batchDraft.toTechId ? 'selected' : ''}>${escapeHTML(t.fullName)} (${escapeHTML(t.vanCode)})</option>`).join('')}</select></div>
           </div>
-          <div><label class="block text-sm font-bold mb-1">Material ERP</label><select name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 42))}</option>`).join('')}</select></div>
-          <div><label class="block text-sm font-bold mb-1">Cantidad</label><input name="qty" type="number" min="1" value="1" required class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
-          <button type="submit" class="w-full py-3 rounded-xl bg-yellow-400 text-gray-900 font-extrabold text-sm">Confirmar traspaso</button>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div class="sm:col-span-2"><label class="block text-sm font-bold mb-1">Material ERP</label><select id="batch-erp-select" name="erp" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm">${state.catalog.map(c => `<option value="${c.erp}">${c.erp} — ${escapeHTML(c.description.slice(0, 38))}</option>`).join('')}</select></div>
+            <div><label class="block text-sm font-bold mb-1">Cantidad</label><input id="batch-qty-input" name="qty" type="number" min="1" value="1" class="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm" /></div>
+          </div>
+          <button type="button" id="add-batch-item-btn" class="w-full py-2.5 rounded-xl bg-gray-900 text-white font-extrabold text-sm hover:bg-gray-800">
+            + Añadir referencia al traspaso
+          </button>
+          ${renderBatchCartHTML('Confirmar traspaso completo')}
         </form>
         <div class="space-y-2">${state.transfers.map(t => `<div class="bg-white border border-gray-200 rounded-xl p-3 text-sm flex justify-between gap-2"><div><strong>${escapeHTML(t.erp)}</strong> · ${t.qty} uds · ${escapeHTML(getUserNameById(t.fromTechId))} → ${escapeHTML(getUserNameById(t.toTechId))}</div><span class="text-xs text-gray-500 shrink-0">${escapeHTML(t.date)}</span></div>`).join('') || '<p class="text-sm text-gray-500">Sin traspasos registrados.</p>'}</div>
       `;
@@ -1058,6 +1335,7 @@
       const teamAddons = getMonthAddons(monthKey);
       const teamEur = teamAddons.reduce((s, a) => s + a.totalEur, 0);
       const weekCompleted = techs.filter(t => state.weeklyForms[`${weekKey}_${t.id}`]).length;
+      const pendingReturnGroups = getPendingReturnGroups();
       const latestMovs = state.movements.slice(0, 15);
       const tabs = [
         ['home', 'Resumen'], ['inventories', 'Inventarios'], ['users', 'Usuarios'], ['addon', 'ADDON'],
@@ -1077,7 +1355,7 @@
           <div class="grid grid-cols-2 gap-3 mb-5">
             <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Técnicos</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${techs.length}</p></div>
             <div class="bg-yellow-50 border border-yellow-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-700">ADDON equipo (${monthKey})</p><p class="text-2xl font-extrabold text-gray-900 mt-1">${teamAddons.reduce((s, a) => s + a.qty, 0)} <span class="text-base font-bold">(${teamEur} €)</span></p></div>
-            <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Devoluciones activas</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${state.returns.length}</p></div>
+            <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Devoluciones pend. (OT)</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${pendingReturnGroups.length}</p></div>
             <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Forms ${weekKey}</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${weekCompleted} / ${techs.length}</p></div>
           </div>
 
@@ -1179,23 +1457,84 @@
         });
       }
 
+      const addBatchBtn = document.getElementById('add-batch-item-btn');
+      if (addBatchBtn) {
+        addBatchBtn.addEventListener('click', () => {
+          const erp = document.getElementById('batch-erp-select')?.value;
+          const qty = parseInt(document.getElementById('batch-qty-input')?.value || '1', 10) || 1;
+          if (!erp) return;
+          addBatchItem(erp, qty);
+        });
+      }
+
       const movForm = document.getElementById('tech-mov-form');
       if (movForm) {
         movForm.addEventListener('submit', async (e) => {
           e.preventDefault();
           const fd = new FormData(movForm);
-          const erp = fd.get('erp');
-          const qty = Math.max(1, parseInt(fd.get('qty'), 10) || 1);
-          const ot = fd.get('ot') || '';
-          let notes = fd.get('notes') || '';
-          if (currentView === 'receive' && albaranPhotoName) {
-            notes = notes ? `${notes} · Foto: ${albaranPhotoName}` : `Foto: ${albaranPhotoName}`;
+          const ot = (fd.get('ot') || batchDraft.ot || '').trim().toUpperCase();
+          let notes = (fd.get('notes') || batchDraft.notes || '').trim();
+
+          if (currentView === 'receive') {
+            const erp = fd.get('erp');
+            const qty = Math.max(1, parseInt(fd.get('qty'), 10) || 1);
+            if (albaranPhotoName) notes = notes ? `${notes} · Foto: ${albaranPhotoName}` : `Foto: ${albaranPhotoName}`;
+            await recordMovement({ techId: currentUser.id, erp, type: 'ENTRADA', qtyDelta: qty, ot, source: 'PWA', notes });
+            albaranPhotoName = '';
+            showToast('Entrada registrada.', 'success');
+            currentView = 'home';
+            render();
+            return;
           }
-          const map = { receive: ['ENTRADA', qty], install: ['INSTALACION', -qty], uninstall: ['DESINSTALACION', qty] };
-          const [type, delta] = map[currentView] || ['MANUAL', qty];
-          await recordMovement({ techId: currentUser.id, erp, type, qtyDelta: delta, ot, source: 'PWA', notes });
-          albaranPhotoName = '';
-          showToast('Movimiento registrado.', 'success');
+
+          let items = [...batchDraft.items];
+          if (!items.length) {
+            const erp = fd.get('erp');
+            const qty = Math.max(1, parseInt(fd.get('qty'), 10) || 1);
+            if (erp) items = [{ erp, qty }];
+          }
+          if (!items.length) return showToast('Añade al menos una referencia al lote.', 'warning');
+
+          const isUninstall = currentView === 'uninstall';
+          const type = isUninstall ? 'DESINSTALACION' : 'INSTALACION';
+          const otKey = normalizeOtKey(ot);
+
+          for (const it of items) {
+            const qty = Math.max(1, parseInt(it.qty, 10) || 1);
+            const opId = generateId('op');
+            const delta = isUninstall ? qty : -qty;
+            await recordMovement({
+              techId: currentUser.id, erp: it.erp, type, qtyDelta: delta, ot,
+              source: isUninstall ? 'DEVOLUCION' : 'PWA', notes, operationId: opId
+            });
+            if (isUninstall) {
+              state.returns.unshift({
+                id: generateId('ret'),
+                operationId: opId,
+                date: getTodayISO(),
+                techId: currentUser.id,
+                ot: otKey,
+                erp: it.erp,
+                qty,
+                reason: notes || `Desinstalación OT ${otKey}`,
+                source: 'DESINSTALACION',
+                status: 'PENDIENTE',
+                createdBy: currentUser.fullName
+              });
+            }
+          }
+
+          addAudit(
+            isUninstall ? 'DESINSTALACION_LOTE' : 'INSTALACION_LOTE',
+            currentUser.id,
+            otKey,
+            `${items.length} referencia(s) · ${items.reduce((s, i) => s + i.qty, 0)} ud(s)`
+          );
+          batchDraft = { mode: null, ot: '', notes: '', fromTechId: currentUser.id, toTechId: 'ALMACEN-MPA', items: [] };
+          saveState();
+          showToast(isUninstall
+            ? `Desinstalación guardada (+stock y 1 devolución pendiente en ${otKey}).`
+            : `Instalación guardada (${items.length} referencia(s)).`, 'success');
           currentView = 'home';
           render();
         });
@@ -1242,14 +1581,20 @@
           e.preventDefault();
           const fd = new FormData(returnForm);
           const techId = fd.get('techId') || currentUser.id;
+          const ot = (fd.get('ot') || '').trim().toUpperCase();
+          const otKey = normalizeOtKey(ot);
           const erp = fd.get('erp');
           const qty = Math.max(1, parseInt(fd.get('qty'), 10) || 1);
           const reason = (fd.get('reason') || '').trim();
-          state.returns.unshift({ id: generateId('ret'), date: getTodayISO(), techId, erp, qty, reason, createdBy: currentUser.fullName });
-          await recordMovement({ techId, erp, type: 'DEVOLUCION', qtyDelta: -qty, source: 'DEVOLUCION', notes: reason });
-          addAudit('DEVOLUCION', techId, erp, `-${qty} uds (${reason})`);
+          const opId = generateId('ret');
+
+          await recordMovement({ techId, erp, type: 'DEVOLUCION', qtyDelta: -qty, ot, source: 'DEVOLUCION', notes: reason, operationId: opId });
+          consumePendingReturns({ techId, ot, erp, qty });
+          addAudit('DEVOLUCION', techId, otKey, `${erp} · -${qty} uds (${reason})`);
+
+          returnFormDraft = { techId, ot: '', erp, qty: 1, reason: '' };
           saveState();
-          showToast('Devolución registrada.', 'success');
+          showToast(`Devolución registrada (-${qty} stock y actualizada en ${otKey}).`, 'success');
           render();
         });
       }
@@ -1259,17 +1604,28 @@
         transferForm.addEventListener('submit', async (e) => {
           e.preventDefault();
           const fd = new FormData(transferForm);
-          const fromTechId = fd.get('fromTechId');
-          const toTechId = fd.get('toTechId');
-          const erp = fd.get('erp');
-          const qty = Math.max(1, parseInt(fd.get('qty'), 10) || 1);
+          const fromTechId = fd.get('fromTechId') || batchDraft.fromTechId;
+          const toTechId = fd.get('toTechId') || batchDraft.toTechId;
           if (fromTechId === toTechId) return showToast('Origen y destino deben ser distintos.', 'warning');
-          state.transfers.unshift({ id: generateId('trf'), date: getTodayISO(), fromTechId, toTechId, erp, qty, createdBy: currentUser.fullName });
-          await recordMovement({ techId: fromTechId, erp, type: 'TRASPASO_SALIDA', qtyDelta: -qty, source: 'TRASPASO', notes: `A ${toTechId}` });
-          await recordMovement({ techId: toTechId, erp, type: 'TRASPASO_ENTRADA', qtyDelta: qty, source: 'TRASPASO', notes: `Desde ${fromTechId}` });
-          addAudit('TRASPASO', `${fromTechId} -> ${toTechId}`, erp, `${qty} uds`);
+
+          let items = [...batchDraft.items];
+          if (!items.length) {
+            const erp = fd.get('erp');
+            const qty = Math.max(1, parseInt(fd.get('qty'), 10) || 1);
+            if (erp) items = [{ erp, qty }];
+          }
+          if (!items.length) return showToast('Añade al menos una referencia al traspaso.', 'warning');
+
+          for (const it of items) {
+            const qty = Math.max(1, parseInt(it.qty, 10) || 1);
+            state.transfers.unshift({ id: generateId('trf'), date: getTodayISO(), fromTechId, toTechId, erp: it.erp, qty, createdBy: currentUser.fullName });
+            await recordMovement({ techId: fromTechId, erp: it.erp, type: 'TRASPASO_SALIDA', qtyDelta: -qty, source: 'TRASPASO', notes: `A ${toTechId}` });
+            await recordMovement({ techId: toTechId, erp: it.erp, type: 'TRASPASO_ENTRADA', qtyDelta: qty, source: 'TRASPASO', notes: `Desde ${fromTechId}` });
+            addAudit('TRASPASO', `${fromTechId} -> ${toTechId}`, it.erp, `${qty} uds`);
+          }
+          batchDraft = { mode: null, ot: '', notes: '', fromTechId: currentUser.id, toTechId: 'ALMACEN-MPA', items: [] };
           saveState();
-          showToast('Traspaso registrado.', 'success');
+          showToast(`Traspaso completo (${items.length} referencia(s)).`, 'success');
           render();
         });
       }
