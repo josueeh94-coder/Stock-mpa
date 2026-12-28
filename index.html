@@ -338,6 +338,7 @@
     let editingBaseErp = null;
     let realtimeChannel = null;
     let isSyncingCatalog = false;
+    let isSyncingAll = false;
     let isHydrating = false;
     let lastHydrateError = '';
     let openReturnKeys = new Set();
@@ -467,6 +468,68 @@
       }
     }
 
+    async function pushGlobalStateSnapshot() {
+      if (!sb || !isOnline) return;
+      const snapshot = {
+        settings: state.settings,
+        stockBase: state.stockBase,
+        returns: state.returns,
+        transfers: state.transfers,
+        weeklyForms: state.weeklyForms,
+        auditLogs: state.auditLogs.slice(0, 150)
+      };
+      const { error } = await sb
+        .from('app_state_sync')
+        .upsert({ key: 'global_state', payload: snapshot, updated_at: new Date().toISOString() }, { onConflict: 'key' });
+      if (error && !(error.message || '').includes('app_state_sync')) {
+        console.warn('No se pudo subir snapshot global:', error.message);
+      }
+    }
+
+    async function pushLocalStateToSupabase(showFeedback = true) {
+      if (!sb || !isOnline) {
+        if (showFeedback) showToast('Sin conexión a Supabase.', 'warning');
+        return;
+      }
+      if (isSyncingAll) return;
+      isSyncingAll = true;
+      render();
+      try {
+        await flushSyncQueue();
+
+        const movPayloads = state.movements
+          .filter(m => m.operationId || m.id)
+          .map(m => ({
+            operation_id: m.operationId || m.id,
+            tech_id: m.techId,
+            erp: m.erp,
+            type: m.type,
+            qty_delta: Number(m.qtyDelta) || 0,
+            stock_before: Number(m.stockBefore) || 0,
+            stock_after: Number(m.stockAfter) || 0,
+            ot: m.ot || '',
+            source: m.source || 'LOCAL_SYNC',
+            notes: m.notes || '',
+            created_by: m.createdBy || currentUser?.fullName || 'Sistema'
+          }));
+
+        if (movPayloads.length) {
+          const { error } = await sb.from('stock_movements').upsert(movPayloads, { onConflict: 'operation_id' });
+          if (error) {
+            if (showFeedback) showToast(`Error subiendo movimientos: ${error.message}`, 'error');
+            return;
+          }
+        }
+
+        await pushGlobalStateSnapshot();
+        await hydrateFromSupabase(false);
+        if (showFeedback) showToast(`Sincronizados ${movPayloads.length} movimiento(s) y estado global a Supabase.`, 'success');
+      } finally {
+        isSyncingAll = false;
+        render();
+      }
+    }
+
     async function flushSyncQueue() {
       if (!sb || !isOnline || state.syncQueue.length === 0) return;
       const pending = [...state.syncQueue];
@@ -516,16 +579,47 @@
       });
     }
 
+    function mergeRemoteGlobalState(remotePayload) {
+      if (!remotePayload || typeof remotePayload !== 'object') return;
+      if (remotePayload.settings) {
+        state.settings = { ...state.settings, ...remotePayload.settings };
+      }
+      if (remotePayload.stockBase && typeof remotePayload.stockBase === 'object') {
+        Object.entries(remotePayload.stockBase).forEach(([techId, erpMap]) => {
+          state.stockBase[techId] = { ...(state.stockBase[techId] || {}), ...(erpMap || {}) };
+        });
+      }
+      if (Array.isArray(remotePayload.returns)) {
+        const map = new Map(state.returns.map(r => [r.id || r.operationId, r]));
+        remotePayload.returns.forEach(r => map.set(r.id || r.operationId, r));
+        state.returns = Array.from(map.values());
+      }
+      if (Array.isArray(remotePayload.transfers)) {
+        const map = new Map(state.transfers.map(t => [t.id, t]));
+        remotePayload.transfers.forEach(t => map.set(t.id, t));
+        state.transfers = Array.from(map.values()).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+      }
+      if (remotePayload.weeklyForms && typeof remotePayload.weeklyForms === 'object') {
+        state.weeklyForms = { ...state.weeklyForms, ...remotePayload.weeklyForms };
+      }
+      if (Array.isArray(remotePayload.auditLogs)) {
+        const map = new Map(state.auditLogs.map(l => [l.id, l]));
+        remotePayload.auditLogs.forEach(l => map.set(l.id, l));
+        state.auditLogs = Array.from(map.values()).sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+      }
+    }
+
     async function hydrateFromSupabase(showFeedback = false) {
       if (!sb || !currentUser || isHydrating) return;
       isHydrating = true;
       lastHydrateError = '';
       if (showFeedback) render();
       try {
-        const [profilesRes, catalogRes, movementsRes] = await Promise.all([
+        const [profilesRes, catalogRes, movementsRes, stateSyncRes] = await Promise.all([
           sb.from('profiles').select('id, full_name, email, role, van_code, active'),
           sb.from('catalog_items').select('erp, category, description, base_qty, is_lock'),
-          sb.from('stock_movements').select('*').order('created_at', { ascending: false }).limit(300)
+          sb.from('stock_movements').select('*').order('created_at', { ascending: false }).limit(500),
+          sb.from('app_state_sync').select('payload').eq('key', 'global_state').maybeSingle()
         ]);
 
         const errs = [profilesRes.error, catalogRes.error, movementsRes.error].filter(Boolean);
@@ -556,6 +650,10 @@
           state.catalog = catalogRes.data.map(c => ({
             erp: c.erp, category: c.category, description: c.description, baseQty: c.base_qty ?? 0, isLock: !!c.is_lock
           }));
+        }
+
+        if (stateSyncRes?.data?.payload) {
+          mergeRemoteGlobalState(stateSyncRes.data.payload);
         }
 
         if (movementsRes.data?.length) {
@@ -611,6 +709,9 @@
           .on('postgres_changes', { event: '*', schema: 'public', table: 'stock_movements' }, () => {
             hydrateFromSupabase(false);
           })
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'app_state_sync' }, () => {
+            hydrateFromSupabase(false);
+          })
           .subscribe();
       } catch (e) {}
     }
@@ -645,7 +746,7 @@
       });
     }
 
-    function updateCommissionSettings(addonEur, lockEur) {
+    async function updateCommissionSettings(addonEur, lockEur) {
       if (currentUser?.role !== 'STL') return showToast('Solo el STL puede editar las tarifas.', 'error');
       state.settings.addonCommissionEur = Math.max(0, Number(addonEur) || 0);
       state.settings.lockCommissionEur = Math.max(0, Number(lockEur) || 0);
@@ -655,6 +756,7 @@
       });
       addAudit('CAMBIO_TARIFAS', 'STL', 'ADDON/CERRADURA', `${state.settings.addonCommissionEur}€ / ${state.settings.lockCommissionEur}€`);
       saveState();
+      await pushGlobalStateSnapshot();
       showToast(`Tarifas actualizadas: ADDON ${state.settings.addonCommissionEur} € · Cerradura ${state.settings.lockCommissionEur} €`, 'success');
       render();
     }
@@ -681,6 +783,7 @@
       const revertText = mov.qtyDelta < 0 ? `+${Math.abs(mov.qtyDelta)}` : `-${mov.qtyDelta}`;
       addAudit('BORRAR_MOVIMIENTO', mov.techId, mov.erp, `${mov.type} (${mov.qtyDelta}) revertido -> ${revertText}`);
       saveState();
+      await pushGlobalStateSnapshot();
       showToast(`Movimiento borrado; stock ajustado (${revertText}).`, 'success');
       render();
     }
@@ -779,7 +882,7 @@
       document.getElementById('edit-base-modal').classList.add('hidden'); editingBaseErp = null;
     });
 
-    document.getElementById('edit-base-form').addEventListener('submit', (e) => {
+    document.getElementById('edit-base-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!editingBaseErp || currentUser?.role !== 'STL') return;
       const techId = selectedTechFilter;
@@ -790,8 +893,9 @@
       state.stockBase[techId][editingBaseErp] = newQty;
       addAudit('CAMBIO_STOCK_BASE', techId, editingBaseErp, `${oldQty} -> ${newQty} (${reason})`);
       saveState();
+      await pushGlobalStateSnapshot();
       document.getElementById('edit-base-modal').classList.add('hidden'); editingBaseErp = null;
-      showToast('Stock base actualizado y auditado.', 'success'); render();
+      showToast('Stock base actualizado y sincronizado.', 'success'); render();
     });
 
     async function handleLogin(email, password) {
@@ -832,12 +936,14 @@
     }
 
     function renderHeader() {
+      const queueCount = state.syncQueue.length;
       return `
         <header class="bg-yellow-400 text-gray-900 px-4 py-4 shadow-sm">
           <div class="max-w-5xl mx-auto relative flex items-center justify-center min-h-[44px]">
             <h1 class="text-xl sm:text-2xl font-extrabold tracking-wider uppercase text-center">STOCK MPA</h1>
             ${currentUser ? `
               <div class="absolute right-0 flex items-center gap-2">
+                ${queueCount > 0 ? `<button onclick="pushLocalStateToSupabase(true)" class="px-2.5 py-1.5 rounded-full text-xs font-extrabold bg-red-700 text-white">Cola (${queueCount})</button>` : ''}
                 <button onclick="hydrateFromSupabase(true)" ${isHydrating ? 'disabled' : ''} title="Refrescar desde Supabase"
                   class="px-3 py-1.5 rounded-full text-xs font-bold bg-white text-gray-900 border border-gray-900/20 hover:bg-gray-100 disabled:opacity-60">
                   ${isHydrating ? '...' : '↻ Nube'}
@@ -926,6 +1032,11 @@
 
       return `
         ${lastHydrateError ? `<div class="mb-4 px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-800">Aviso Supabase: ${escapeHTML(lastHydrateError)}</div>` : ''}
+        <div class="mb-4 flex justify-end">
+          <button onclick="pushLocalStateToSupabase(true)" ${isSyncingAll ? 'disabled' : ''} class="px-4 py-2 rounded-xl bg-gray-900 text-white text-xs font-extrabold hover:bg-gray-800 disabled:opacity-60">
+            ${isSyncingAll ? 'Subiendo...' : `Subir todo a Supabase (${state.movements.length})`}
+          </button>
+        </div>
         <div class="grid grid-cols-2 gap-3 mb-6">
           <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Referencias</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${state.catalog.length}</p></div>
           <div class="bg-white border border-gray-200 rounded-2xl p-4"><p class="text-xs font-semibold text-gray-500">Stock actual</p><p class="text-3xl font-extrabold text-gray-900 mt-1">${totalStock}</p></div>
@@ -1366,9 +1477,14 @@
           </form>
 
           <div class="bg-white border border-gray-200 rounded-2xl p-4 space-y-3 mb-5">
-            <button onclick="syncCatalogToSupabase()" ${isSyncingCatalog ? 'disabled' : ''} class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-yellow-400 text-gray-900 text-sm font-extrabold hover:bg-yellow-500 disabled:opacity-60">
-              ${isSyncingCatalog ? 'Sincronizando...' : 'Sincronizar 49 materiales a Supabase'}
-            </button>
+            <div class="flex flex-wrap gap-2.5">
+              <button onclick="pushLocalStateToSupabase(true)" ${isSyncingAll ? 'disabled' : ''} class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-gray-900 text-white text-sm font-extrabold hover:bg-gray-800 disabled:opacity-60">
+                ${isSyncingAll ? 'Subiendo...' : `Subir todo a Supabase (${state.movements.length})`}
+              </button>
+              <button onclick="syncCatalogToSupabase()" ${isSyncingCatalog ? 'disabled' : ''} class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-yellow-400 text-gray-900 text-sm font-extrabold hover:bg-yellow-500 disabled:opacity-60">
+                ${isSyncingCatalog ? 'Sincronizando...' : 'Sincronizar 49 materiales a Supabase'}
+              </button>
+            </div>
             <div class="flex flex-wrap gap-2.5">
               <button onclick="exportInventoriesCSV()" class="px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold hover:bg-gray-50">Exportar Inventarios</button>
               <button onclick="exportMovementsCSV()" class="px-4 py-2 rounded-xl border border-gray-300 text-sm font-bold hover:bg-gray-50">Exportar Movimientos</button>
@@ -1500,6 +1616,7 @@
           batchDraft = { mode: null, ot: '', notes: '', fromTechId: currentUser.id, toTechId: 'ALMACEN-MPA', items: [] };
           albaranPhotoName = '';
           saveState();
+          await pushGlobalStateSnapshot();
           showToast(
             isReceive ? `Entrada guardada (${items.length} referencia(s)).`
               : (isUninstall ? 'Desinstalación guardada.' : 'Instalación guardada.'),
@@ -1554,6 +1671,7 @@
           addAudit('ALTA_ADDON_LOTE', techId, ot || 'SIN-OT', `${items.length} ref · ${totalUnits} uds · ${totalBatchEur}€`);
           batchDraft = { mode: null, ot: '', notes: '', fromTechId: currentUser.id, toTechId: 'ALMACEN-MPA', items: [] };
           saveState();
+          await pushGlobalStateSnapshot();
           showToast(`Lote ADDON registrado: ${items.length} ref (${totalBatchEur} €).`, 'success');
           currentView = currentUser.role === 'STL' ? 'home' : 'commissions'; render();
         });
@@ -1596,6 +1714,7 @@
           returnBatchItems = [];
           returnFormDraft = { techId, ot: '', erp: '', qty: 1, reason: '' };
           saveState();
+          await pushGlobalStateSnapshot();
           showToast(`Devolución registrada: ${lines.length} línea(s) (-${totalUnits} uds en ${otKey}).`, 'success');
           render();
         });
@@ -1625,6 +1744,7 @@
           }
           batchDraft = { mode: null, ot: '', notes: '', fromTechId: currentUser.id, toTechId: 'ALMACEN-MPA', items: [] };
           saveState();
+          await pushGlobalStateSnapshot();
           showToast(`Traspaso completo (${items.length} referencia(s)).`, 'success');
           render();
         });
@@ -1632,7 +1752,7 @@
 
       const weeklyForm = document.getElementById('weekly-form');
       if (weeklyForm) {
-        weeklyForm.addEventListener('submit', (e) => {
+        weeklyForm.addEventListener('submit', async (e) => {
           e.preventDefault();
           const fd = new FormData(weeklyForm);
           const techId = fd.get('techId') || currentUser.id;
@@ -1641,6 +1761,7 @@
           state.weeklyForms[`${weekKey}_${techId}`] = { date: getTodayISO(), notes, createdBy: currentUser.fullName };
           addAudit('FORMS_SEMANAL', techId, weekKey, notes);
           saveState();
+          await pushGlobalStateSnapshot();
           showToast(`Cierre ${weekKey} guardado.`, 'success');
           render();
         });
